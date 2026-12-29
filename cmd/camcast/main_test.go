@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -68,7 +69,10 @@ func TestWhatCannotBeServedIsSaid(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("listen: 0.0.0.0:8554\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for want, args := range map[string][]string{"usage": nil, "no such file": {bad + "x"}, "every address": {bad}} {
+	if err := run(t.Context(), []string{bad + "x"}); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("without its file it says %v", err)
+	}
+	for want, args := range map[string][]string{"usage": nil, "every address": {bad}} {
 		if err := run(t.Context(), args); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("camcast %v says %v, want something about %q", args, err, want)
 		}

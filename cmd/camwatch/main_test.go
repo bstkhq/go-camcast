@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -99,6 +100,25 @@ func TestCamwatchMeasuresTheChannelAndNotWhoReadsIt(t *testing.T) {
 	}
 	if n := strings.Count(out.String(), " pictures, delay "); n != 4 {
 		t.Errorf("%d lines of a second, want 4:\n%s", n, out.String())
+	}
+}
+
+func TestCamwatchCountsUntilItsTimeEnds(t *testing.T) {
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
+	t.Parallel()
+	out := &stuck{pause: 3 * time.Second}
+	if err := run(t.Context(), []string{"-for", "1500ms", share(t)}, out); err != nil {
+		t.Fatal(err)
+	}
+	var pictures int
+	_, counts, _ := strings.Cut(out.String(), " Pictures:")
+	if _, err := fmt.Sscan(counts, &pictures); err != nil || pictures == 0 || pictures > 50 {
+		t.Errorf("%d pictures in 1.5 s at 30 a second, with %v:\n%s", pictures, err, out.String())
 	}
 }
 

@@ -16,6 +16,7 @@ type summary struct {
 	told    int   // How many delays the seconds before had.
 	seconds []int // The pictures of each one.
 	now     int   // Those of this one.
+	stats   client.Stats
 }
 
 // add takes the newest picture, which may be the last one again.

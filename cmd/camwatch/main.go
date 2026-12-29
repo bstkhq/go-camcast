@@ -54,7 +54,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "%+v\n%s", c.Stats(), seen.total())
+	_, err = fmt.Fprintf(out, "%+v\n%s", seen.stats, seen.total())
 	return err
 }
 
@@ -63,7 +63,7 @@ const unread = 60
 
 // watch looks for a new picture each millisecond, as a program that paints would, and
 // prints a line each second. Whoever reads the lines may stop for a while: that says nothing
-// of the channel, so they are written apart.
+// of the channel, so they are written apart. It closes the client when the time ends.
 func watch(ctx context.Context, c *client.Client, out io.Writer) (*summary, error) {
 	look, second := time.NewTicker(time.Millisecond), time.NewTicker(time.Second)
 	defer look.Stop()
@@ -74,6 +74,9 @@ func watch(ctx context.Context, c *client.Client, out io.Writer) (*summary, erro
 	for {
 		select {
 		case <-ctx.Done():
+			// Before the wait for who reads the lines.
+			seen.stats = c.Stats()
+			c.Close()
 			close(lines)
 			return &seen, <-written
 		case err := <-written:
