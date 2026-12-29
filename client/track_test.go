@@ -92,10 +92,10 @@ func TestAPictureThatLostAPacketIsNotSeenNorThoseThatNeedIt(t *testing.T) {
 						track.lost()
 						continue
 					}
-					got = append(got, see(track.add(p), q)...)
+					got = append(got, see(track.add(p, 0), q)...)
 				}
 				// The start of another picture ends one without marks, or without its last packet.
-				got = append(got, see(track.add(packet(3, false, c.slices[1][0])), q)...)
+				got = append(got, see(track.add(packet(3, false, c.slices[1][0]), 0), q)...)
 				want := []string{"[2]", "[0 2]", "[0 1]", "[0 1 2]"}[(missing+12)/3%4]
 				if !marks && missing == 3 {
 					want = "[2]" // For all it is known, the packet was the end of the one before.
@@ -112,10 +112,10 @@ func TestAPictureThatLostAPacketIsNotSeenNorThoseThatNeedIt(t *testing.T) {
 
 func TestAWholePictureDoesNotWaitAfterALoss(t *testing.T) {
 	track, q := track264(t), newQueue("h264")
-	see(track.add(packet(0, true, slices264[0][0])), q)
-	see(track.add(packet(1, false, slices264[1][0])), q)
+	see(track.add(packet(0, true, slices264[0][0]), 0), q)
+	see(track.add(packet(1, false, slices264[1][0]), 0), q)
 	track.lost()
-	if got := see(track.add(packet(2, true, slices264[0][0])), q); fmt.Sprint(got) != "[2]" {
+	if got := see(track.add(packet(2, true, slices264[0][0]), 0), q); fmt.Sprint(got) != "[2]" {
 		t.Errorf("sees %v with the packet of a whole picture, want that one", got)
 	}
 }
@@ -136,7 +136,7 @@ func TestAPictureThatCannotBeReadIsSaidOnceAndInItsPlace(t *testing.T) {
 	} {
 		var got []arrived
 		for i, payload := range [][]byte{c.bad, c.bad, c.good} {
-			got = append(got, c.track.add(packet(1, i == 2, payload))...)
+			got = append(got, c.track.add(packet(1, i == 2, payload), 0)...)
 		}
 		if len(got) != 1 || got[0].data != nil {
 			t.Errorf("%s: %+v, want one broken picture", name, got)
@@ -147,7 +147,7 @@ func TestAPictureThatCannotBeReadIsSaidOnceAndInItsPlace(t *testing.T) {
 	track, q := track264(t), newQueue("h264")
 	var got []uint32
 	for i, payload := range [][]byte{slices264[0][0], {0x18, 0, 9, 1}, slices264[1][0], slices264[1][0]} {
-		got = append(got, see(track.add(packet(i, false, payload)), q)...)
+		got = append(got, see(track.add(packet(i, false, payload), 0), q)...)
 	}
 	if fmt.Sprint(got) != "[0]" {
 		t.Errorf("sees %v, want only the one before the broken one", got)
@@ -156,9 +156,9 @@ func TestAPictureThatCannotBeReadIsSaidOnceAndInItsPlace(t *testing.T) {
 
 func TestATimestampThatComesBackIsAnotherPicture(t *testing.T) {
 	track, q := track264(t), newQueue("h264")
-	see(track.add(packet(0, true, []byte{0x18, 0, 9, 1})), q)
-	see(track.add(packet(1, true, slices264[0][0])), q)
-	if got := see(track.add(packet(0, true, slices264[0][0])), q); len(got) != 1 {
+	see(track.add(packet(0, true, []byte{0x18, 0, 9, 1}), 0), q)
+	see(track.add(packet(1, true, slices264[0][0]), 0), q)
+	if got := see(track.add(packet(0, true, slices264[0][0]), 0), q); len(got) != 1 {
 		t.Error("a good picture is refused for the timestamp of a broken one")
 	}
 }
@@ -184,7 +184,7 @@ func TestParametersThatEndTooSoonAreADamagedPicture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := track.add(packet(0, true, unit("4401c0"))); len(got) != 1 || got[0].data != nil {
+	if got := track.add(packet(0, true, unit("4401c0")), 0); len(got) != 1 || got[0].data != nil {
 		t.Errorf("%+v, want a broken picture", got)
 	}
 }
@@ -193,11 +193,11 @@ func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
 	track := track264(t)
 	comment := []byte{6, 5, 2, 7, 7, 0x80}
 	for i, unit := range [][]byte{sequence1, picture1, comment} {
-		if got := track.add(packet(i, true, unit)); len(got) > 0 {
+		if got := track.add(packet(i, true, unit), 0); len(got) > 0 {
 			t.Fatalf("%+v of no picture", got)
 		}
 	}
-	got := track.add(packet(3, true, slices264[0][0]))
+	got := track.add(packet(3, true, slices264[0][0]), 0)
 	if len(got) != 1 || !got[0].whole || !bytes.Contains(join(got[0].parameters.units()), sequence1) || !bytes.Contains(got[0].data, comment) {
 		t.Errorf("%+v, want a whole picture with what came before it", got)
 	}
@@ -225,13 +225,13 @@ func TestADamagedPartOfAPictureIsNotTakenForAnother(t *testing.T) {
 		},
 	} {
 		for i, unit := range c.good {
-			if got := c.track.add(packet(i, true, unit)); len(got) > 0 {
+			if got := c.track.add(packet(i, true, unit), 0); len(got) > 0 {
 				t.Errorf("%s: %x is taken for a damaged picture", name, unit)
 			}
 		}
 		for i, head := range c.heads {
 			damaged := append([]byte{head}, c.part[1:]...)
-			if got := c.track.add(packet(100+i, true, damaged)); len(got) != 1 || got[0].data != nil {
+			if got := c.track.add(packet(100+i, true, damaged), 0); len(got) != 1 || got[0].data != nil {
 				t.Errorf("%s: %x is not taken for a damaged picture", name, damaged)
 			}
 		}
@@ -251,7 +251,7 @@ func TestAPartOfAPictureDamagedInItsMiddleBreaksIt(t *testing.T) {
 		add := func(i int, units ...[]byte) []arrived {
 			var got []arrived
 			for j, unit := range units {
-				got = append(got, c.track.add(packet(i, j == len(units)-1, unit))...)
+				got = append(got, c.track.add(packet(i, j == len(units)-1, unit), 0)...)
 			}
 			return got
 		}
@@ -300,7 +300,7 @@ func TestAPartWithoutItsEndBreaksThePicture(t *testing.T) {
 			for j, payload := range x.payloads {
 				p := packet(i, j == len(x.payloads)-1, payload)
 				p.SequenceNumber = uint16(j)
-				got = append(got, c.track.add(p)...)
+				got = append(got, c.track.add(p, 0)...)
 			}
 			if len(got) != 1 || (got[0].data != nil) != x.good {
 				t.Errorf("%s %d: %+v, want one picture, good: %v", name, i, got, x.good)
@@ -313,7 +313,7 @@ func TestTheTwoFieldsOfAPictureMayBeOfDifferentKinds(t *testing.T) {
 	track := track264(t)
 	var got []arrived
 	for i, unit := range [][]byte{slices264[0][0], slices264[0][1], slices264[1][0], slices264[1][1]} {
-		got = append(got, track.add(packet(0, i == 3, unit))...)
+		got = append(got, track.add(packet(0, i == 3, unit), 0)...)
 	}
 	if len(got) != 1 || got[0].data == nil || !got[0].whole {
 		t.Errorf("%+v, want one whole picture", got)
@@ -340,7 +340,7 @@ func TestTheNewestParametersGoWithEachWholePicture(t *testing.T) {
 		units := append(slices.Clone(c.came), slices264[0][0])
 		var got []arrived
 		for j, unit := range units {
-			got = append(got, track.add(packet(i, j == len(units)-1, unit))...)
+			got = append(got, track.add(packet(i, j == len(units)-1, unit), 0)...)
 		}
 		if want := join(c.want); len(got) != 1 || !got[0].whole || !bytes.Equal(join(got[0].parameters.units()), want) {
 			t.Errorf("picture %d: %+v, want one with %x", i, got, want)
@@ -366,7 +366,7 @@ func TestParametersOnTheirOwnAreForAWholePictureUntilOneProvesThem(t *testing.T)
 		var got []uint32
 		broken := 0
 		for i, unit := range c.units {
-			for _, p := range track.add(packet(i, true, unit)) {
+			for _, p := range track.add(packet(i, true, unit), 0) {
 				broken += p.bad
 				if p.data == nil {
 					broken++
@@ -385,17 +385,17 @@ func TestParametersOnTheirOwnAreForAWholePictureUntilOneProvesThem(t *testing.T)
 
 func TestNothingIsKeptForEachOfManyParameters(t *testing.T) {
 	track, q := track264(t), newQueue("h264")
-	see(track.add(packet(0, true, sequence1)), q)
+	see(track.add(packet(0, true, sequence1), 0), q)
 	const times = 100000
 	for i := range times {
-		if got := track.add(packet(1+i, true, picture1)); len(got) > 0 {
+		if got := track.add(packet(1+i, true, picture1), 0); len(got) > 0 {
 			t.Fatalf("%+v of no picture", got)
 		}
 	}
 	if kept := len(track.between.units) + len(track.between.parameters) + len(track.between.doubts); kept > 4 {
 		t.Errorf("%d units are kept, want 2, and two doubts", kept)
 	}
-	got := track.add(packet(times+1, true, slices264[1][0]))
+	got := track.add(packet(times+1, true, slices264[1][0]), 0)
 	if len(got) != 1 || q.add(got[0], time.Time{}) != times+2 {
 		t.Errorf("%d pictures, want one that skips all of them", len(got))
 	}
@@ -408,7 +408,7 @@ func TestWhatComesBetweenPicturesHasAnEndToo(t *testing.T) {
 	comment = append(comment, 0x80)
 	broken := 0
 	for i := range 40 {
-		for _, p := range append(track.add(packet(2*i, true, comment)), track.add(packet(2*i+1, true, []byte{6, 1, 0, 0x80}))...) {
+		for _, p := range append(track.add(packet(2*i, true, comment), 0), track.add(packet(2*i+1, true, []byte{6, 1, 0, 0x80}), 0)...) {
 			if p.data == nil {
 				broken++
 			}
@@ -417,7 +417,7 @@ func TestWhatComesBetweenPicturesHasAnEndToo(t *testing.T) {
 	if broken != 2 {
 		t.Errorf("%d broken pictures in 40 MB of comments, want one each 16", broken)
 	}
-	if got := track.add(packet(100, true, slices264[0][0])); len(got) != 1 || len(got[0].data) > largest {
+	if got := track.add(packet(100, true, slices264[0][0]), 0); len(got) != 1 || len(got[0].data) > largest {
 		t.Errorf("%d pictures, want one of up to %d bytes", len(got), largest)
 	}
 }
@@ -429,7 +429,7 @@ func TestAnEndlessPictureIsBroken(t *testing.T) {
 		piece := make([]byte, 1<<20)
 		piece[0] = 0x41
 		pieces = append(pieces, weak.Make(&piece[0]))
-		if got := track.add(packet(0, false, piece)); len(got) > 0 {
+		if got := track.add(packet(0, false, piece), 0); len(got) > 0 {
 			t.Fatalf("%d pictures of one without end", len(got))
 		}
 	}
@@ -443,7 +443,7 @@ func TestAnEndlessPictureIsBroken(t *testing.T) {
 	if kept > 17 {
 		t.Errorf("%d MB of it are kept, want 17 at most", kept)
 	}
-	if got := track.add(packet(1, true, slices264[0][0])); len(got) != 2 || got[0].data != nil || got[1].data == nil {
+	if got := track.add(packet(1, true, slices264[0][0]), 0); len(got) != 2 || got[0].data != nil || got[1].data == nil {
 		t.Errorf("%d pictures, want a broken one and a good one", len(got))
 	}
 }
@@ -496,7 +496,7 @@ func TestTwoJPEGsAreNeverMixed(t *testing.T) {
 				track.lost()
 				continue
 			}
-			pictures := track.add(p)
+			pictures := track.add(p, 0)
 			for _, a := range pictures {
 				if a.data == nil {
 					broken++

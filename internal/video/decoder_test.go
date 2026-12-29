@@ -223,6 +223,40 @@ func TestPicturesOutOfOrderKeepTheirTimes(t *testing.T) {
 	}
 }
 
+// Those that are forgotten come out no more, and the ones that need them are whole.
+func TestForgottenPicturesStayInTheDecoderForTheOthers(t *testing.T) {
+	pictures(t, H264) // It skips the test without FFmpeg.
+	d, err := NewDecoder(H264)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	shown := []int64{0, 3, 1, 2, 6, 4, 5}
+	var out []int64
+	forgotten := 0
+	for i, data := range split(t, "reordered.h264", H264) {
+		if i == 3 {
+			forgotten = d.Forget()
+		}
+		m, captured, err := d.Decode(data, time.Unix(shown[i], 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m == nil {
+			continue
+		}
+		out = append(out, captured.Unix())
+		want := (int(shade(int(captured.Unix()))) - 16) * 255 / 219
+		if got := int(m.RGBAAt(width/2, height/2).G); got < want-10 || got > want+10 {
+			t.Errorf("picture %d has shade %d, want %d", captured.Unix(), got, want)
+		}
+	}
+	// The second to come is shown the fourth, and was forgotten as it waited.
+	if forgotten == 0 || slices.Contains(out[1:], 3) || !slices.Contains(out, 2) || !slices.Contains(out, 4) {
+		t.Errorf("%d forgotten and %v came out", forgotten, out)
+	}
+}
+
 // The file has ten of the same pictures, and a whole one each five. The decoder holds two, so
 // that the next whole one brings out both:
 //

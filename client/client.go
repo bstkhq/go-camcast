@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
@@ -80,6 +81,7 @@ type Stats struct {
 	Pictures    uint64 // Ready to paint.
 	LostPackets uint64
 	Skipped     uint64 // Came and were not painted: broken, late or in need of a lost one.
+	Rested      uint64 // Came and were not given because of a rest.
 }
 
 // Client watches a channel.
@@ -92,7 +94,13 @@ type Client struct {
 	mu     sync.Mutex
 	latest Picture
 	stats  Stats
+	turns  atomic.Uint64 // The turn of now. It changes along with latest.
 }
+
+// turn counts the times that a client began to rest or went on, so it rests in the odd ones.
+type turn uint64
+
+func (t turn) rests() bool { return t%2 == 1 }
 
 // Open starts to watch an address as rtsp://host:8554/room/live and returns at once. It
 // fails only for an address that is not one, or where FFmpeg's libraries are missing.
@@ -154,6 +162,39 @@ func (c *Client) Latest() (Picture, bool) {
 	return c.latest, time.Since(c.latest.Ready) < fresh
 }
 
+// Rest has the client give no picture until it is told to go on, and spares the work of
+// decoding those of a JPEG channel. In H.264 and H.265 each picture needs others, so they are
+// still decoded. The client stays connected, and connects again if it has to. After a rest
+// Latest has nothing until the next picture comes. It may be called at any time, from any
+// goroutine, and saying the same again changes nothing.
+func (c *Client) Rest(rest bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rest == c.turn().rests() {
+		return
+	}
+	c.turns.Add(1)
+	c.latest = Picture{}
+}
+
+// turn is the one of now.
+func (c *Client) turn() turn { return turn(c.turns.Load()) }
+
+// hides reports whether a picture that came in a turn is not to be given: the client rests, or
+// has done so since. It takes the lock as held.
+func (c *Client) hides(came turn) bool { return came.rests() || came != c.turn() }
+
+// spares counts a picture that is not decoded because of a rest, and is false for one to decode.
+func (c *Client) spares(p compressed) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hides(p.turn) {
+		return false
+	}
+	c.stats.Rested++
+	return true
+}
+
 // Stats returns the counts so far.
 func (c *Client) Stats() Stats {
 	c.mu.Lock()
@@ -174,13 +215,14 @@ func (c *Client) skip(pictures int) {
 func (c *Client) run(ctx context.Context) {
 	defer close(c.done)
 	log := c.options.Log.With("channel", c.url.Path)
+	came := func() uint64 { s := c.Stats(); return s.Pictures + s.Rested }
 	for last := ""; ctx.Err() == nil; {
-		before := c.Stats().Pictures
+		before := came()
 		err := c.watch(ctx, log)
 		if ctx.Err() != nil {
 			return
 		}
-		if c.Stats().Pictures > before {
+		if came() > before {
 			last = ""
 		}
 		if fmt.Sprint(err) != last {
@@ -235,7 +277,7 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 		t.lost()
 	}
 	conn.OnPacketRTP(media, t.format, func(packet *rtp.Packet) {
-		for _, picture := range t.add(packet) {
+		for _, picture := range t.add(packet, c.turn()) {
 			// It may be the picture before this packet's.
 			captured, _ := conn.PacketNTP(media, &rtp.Packet{Header: rtp.Header{PayloadType: packet.PayloadType, Timestamp: picture.at}})
 			c.skip(pictures.add(picture, captured))
@@ -248,7 +290,7 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	log.Info("watching", "format", t.codec)
 	ended := make(chan error, 1)
 	go func() { ended <- conn.Wait() }()
-	err = c.decode(ctx, &reader{Decoder: decoder, good: described, proven: &t.proven, skip: c.skip}, pictures, ended)
+	err = c.decode(ctx, &reader{Decoder: decoder, alone: t.codec == video.JPEG, good: described, proven: &t.proven, skip: c.skip}, pictures, ended)
 	conn.Close() // Nothing more comes after it.
 	decoder.Flush()
 	c.skip(t.left() + pictures.left() + decoder.Dropped())
@@ -278,12 +320,19 @@ func (c *Client) decode(ctx context.Context, decoder *reader, pictures *queue, e
 // paint makes ready what waits.
 func (c *Client) paint(decoder *reader, pictures *queue) {
 	for next, ok := pictures.pop(); ok; next, ok = pictures.pop() {
+		if decoder.alone && c.spares(next) {
+			continue
+		}
+		if next.turn != decoder.turn {
+			decoder.turn = next.turn
+			c.count(func(s *Stats) { s.Rested += uint64(decoder.Forget()) })
+		}
 		picture, captured, err := decoder.read(next)
 		if err != nil {
 			c.skip(1 + pictures.spoiled())
 		}
 		if picture != nil {
-			c.show(picture, captured)
+			c.show(picture, captured, next.turn)
 		}
 	}
 }
@@ -292,6 +341,8 @@ func (c *Client) paint(decoder *reader, pictures *queue) {
 // of the description until some have.
 type reader struct {
 	*video.Decoder
+	alone  bool // No picture needs another.
+	turn   turn // The last picture's.
 	good   known
 	proven *proven
 	skip   func(pictures int)
@@ -327,9 +378,14 @@ func (r *reader) with(parameters known, p compressed) (*image.RGBA, time.Time, e
 	return picture, captured, err
 }
 
-func (c *Client) show(painted *image.RGBA, captured time.Time) {
+// show gives a picture that came in a turn.
+func (c *Client) show(painted *image.RGBA, captured time.Time, came turn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.hides(came) {
+		c.stats.Rested++
+		return
+	}
 	c.stats.Pictures++
 	c.latest = Picture{Image: painted, Number: c.stats.Pictures, Captured: captured, Ready: time.Now()}
 }
