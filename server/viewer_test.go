@@ -375,6 +375,50 @@ func TestAComputerIsNotSlowForWhatTheViewersBeforeSaw(t *testing.T) {
 	})
 }
 
+func TestAViewerThatSawALatePictureWaitsForTheNext(t *testing.T) {
+	const fast, slow = 30 * time.Millisecond, 800 * time.Millisecond
+	for name, c := range map[string]struct {
+		first time.Duration // When the first whole picture comes. Then there is one each second.
+		ages  []time.Duration
+		began time.Duration
+		gone  time.Duration // When it is told that there is nothing, or 0.
+	}{
+		"both late":         {1650 * time.Millisecond, []time.Duration{slow, slow}, 2650 * time.Millisecond, 0},
+		"both late, sooner": {1450 * time.Millisecond, []time.Duration{slow, slow}, 2450 * time.Millisecond, 0},
+		"only the first":    {1650 * time.Millisecond, []time.Duration{slow, fast}, 2650 * time.Millisecond, 0},
+		"and no more":       {1650 * time.Millisecond, []time.Duration{slow}, 0, 1650*time.Millisecond + longest},
+		"none":              {time.Minute, nil, 0, longest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				channel := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
+				channel.opened()
+				a := arrive(channel)
+				start := time.Now()
+				go func() {
+					time.Sleep(c.first)
+					for _, age := range c.ages {
+						channel.admit(age)
+						time.Sleep(time.Second)
+					}
+				}()
+				var gone time.Duration
+				for range 100 {
+					time.Sleep(50 * time.Millisecond)
+					synctest.Wait()
+					if any, _ := channel.watching(); !any && gone == 0 {
+						gone = time.Since(start)
+					}
+				}
+				time.Sleep(time.Minute)
+				if a.began != c.began || gone != c.gone {
+					t.Errorf("began after %v and gone after %v, want %v and %v", a.began, gone, c.began, c.gone)
+				}
+			})
+		})
+	}
+}
+
 func TestAPictureIsNotOldWhenOneOfTwoViewersIsStuck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, age := range []time.Duration{0, 60 * time.Millisecond, late - settling} {

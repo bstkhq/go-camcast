@@ -18,11 +18,10 @@ const (
 	// late one after another, it begins with one that is.
 	patience = time.Second
 	// overdue is how long a viewer waits with no whole picture at all before the encoder starts
-	// again, to have one at once. A new encoder has as long, so it happens once at most for
-	// each viewer.
+	// again, to have one at once. A new encoder has as long.
 	overdue = 1500 * time.Millisecond
-	// longest is how long a viewer waits in all, less than the time that players give a server
-	// to answer.
+	// longest is how long a viewer waits for a whole picture, and then for another one if the
+	// first was late. Both together are less than the time that players give a server to answer.
 	longest = 2500 * time.Millisecond
 	// seating is how long the others wait for one that begins with an old picture. One that
 	// takes longer, or longer than a new one has, would begin in the middle, so it is told to
@@ -38,6 +37,7 @@ type viewer struct {
 	since         time.Time
 
 	begun  bool
+	passed chan struct{} // Holds one when a late picture is left for a better one.
 	turn   chan struct{} // Closed when the next picture is one that it can begin with.
 	seated chan struct{} // Closed once it gets what the channel sends.
 	fate   atomic.Bool   // Set by the first of sit and miss.
@@ -45,7 +45,7 @@ type viewer struct {
 }
 
 func newViewer(address, user string, protocol gortsplib.Protocol, expel func()) *viewer {
-	return &viewer{address: address, user: user, protocol: protocol, since: time.Now(), turn: make(chan struct{}), seated: make(chan struct{}), expel: expel}
+	return &viewer{address: address, user: user, protocol: protocol, since: time.Now(), passed: make(chan struct{}, 1), turn: make(chan struct{}), seated: make(chan struct{}), expel: expel}
 }
 
 // sit says that the viewer is ready, and reports whether it is in time.
@@ -64,17 +64,31 @@ func (v *viewer) miss() {
 	}
 }
 
+// pass tells the viewer that a late picture is not for it.
+func (v *viewer) pass() {
+	select {
+	case v.passed <- struct{}{}:
+	default:
+	}
+}
+
 // wait waits for the viewer's turn, and reports whether it came.
 func (v *viewer) wait(stop <-chan struct{}) bool {
 	limit := time.NewTimer(longest)
 	defer limit.Stop()
-	select {
-	case <-v.turn:
-		return true
-	case <-limit.C:
-	case <-stop:
+	for passed := v.passed; ; {
+		select {
+		case <-v.turn:
+			return true
+		case <-passed:
+			passed = nil // Only the first one gives it more time.
+			limit.Reset(longest)
+		case <-limit.C:
+			return false
+		case <-stop:
+			return false
+		}
 	}
-	return false
 }
 
 // admit gives their turn to the viewers that can begin with the next picture, which is a whole
@@ -115,10 +129,15 @@ func (c *channel) beginners(age time.Duration) []*viewer {
 	}
 	var out []*viewer
 	for _, v := range c.viewers {
-		if !v.begun && (fresh(age) || c.slow > 1 && time.Since(v.since) >= patience) {
+		if v.begun {
+			continue
+		}
+		if fresh(age) || c.slow > 1 && time.Since(v.since) >= patience {
 			v.begun = true
 			close(v.turn)
 			out = append(out, v)
+		} else {
+			v.pass()
 		}
 	}
 	return out

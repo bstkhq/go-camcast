@@ -115,7 +115,8 @@ is busy, the next one is used.
 
 A viewer of a compressed channel begins with a whole picture. The first one gets it at once,
 and those who come later within a second or so. With no picture for 2.5 s, because the camera
-gives none, the server answers that it is unavailable.
+gives none, the server answers that it is unavailable. Where the first one comes late, the
+viewer waits up to 2.5 s more for the next, and begins with it.
 
 **`jpeg` or `h264`?** `jpeg` has the least delay and costs the server almost nothing, but
 takes some ten times the network: 50 to 75 Mbit/s for each viewer at 1080p30.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"net"
 	"net/netip"
 	neturl "net/url"
 	"slices"
@@ -29,7 +30,10 @@ const (
 	// silence is how long a channel may give nothing before the client connects again. One
 	// that gives pictures that need a lost one is not silent: a whole one is on its way.
 	silence = 3 * time.Second
-	retry   = 500 * time.Millisecond
+	// answer is how long a server has to answer, more than this library's waits for a picture
+	// that a viewer can begin with.
+	answer = 6 * time.Second
+	retry  = 500 * time.Millisecond
 	// fresh is how long a picture counts as what the camera sees now.
 	fresh = time.Second
 )
@@ -195,7 +199,8 @@ func (c *Client) watch(ctx context.Context, log *slog.Logger) error {
 	protocol := protocols[c.options.Transport]
 	conn := &gortsplib.Client{
 		Scheme: c.url.Scheme, Host: c.url.Host, Protocol: &protocol,
-		ReadTimeout: silence, WriteTimeout: silence,
+		ReadTimeout: answer, WriteTimeout: silence,
+		DialContext:   (&net.Dialer{Timeout: silence}).DialContext,
 		OnDecodeError: func(error) {}, // Counted as lost packets or skipped pictures.
 	}
 	if err := conn.Start(); err != nil {

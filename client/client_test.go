@@ -198,7 +198,8 @@ type other struct {
 	stream *gortsplib.ServerStream
 	media  *description.Media
 	encode func([][]byte) ([]*rtp.Packet, error)
-	sent   [][][]byte // The units of each picture.
+	sent   [][][]byte    // The units of each picture.
+	waits  time.Duration // Before it answers that it plays.
 }
 
 func (o *other) OnDescribe(*gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
@@ -210,6 +211,7 @@ func (o *other) OnSetup(*gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *go
 }
 
 func (o *other) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	time.Sleep(o.waits)
 	return &base.Response{StatusCode: base.StatusOK}, nil
 }
 
@@ -625,6 +627,18 @@ func TestClientWaitsForAWholePictureForAsLongAsOthersCome(t *testing.T) {
 	wait(t, "pictures again", func() bool { return watcher.Stats().Pictures >= 20 })
 	if stats := watcher.Stats(); stats.Connections != 1 || stats.Skipped < back/2 {
 		t.Errorf("%+v, want more than %d skipped and the first connection still", stats, back/2)
+	}
+}
+
+func TestClientWaitsForAServerThatHasNoGoodPictureYet(t *testing.T) {
+	t.Parallel()
+	address, camera := serveOther(t, "h264")
+	camera.waits = 5 * time.Second // The most that this library's server takes.
+	watcher := watch(t, address, client.TCP)
+	camera.send(t, untouched)
+	wait(t, "a picture", func() bool { return watcher.Stats().Pictures > 0 })
+	if n := watcher.Stats().Connections; n != 1 {
+		t.Errorf("%d connections, want 1", n)
 	}
 }
 
