@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/bstkhq/go-camcast/internal/capture"
 	"github.com/bstkhq/go-camcast/internal/jpegrtp"
+	"github.com/bstkhq/go-camcast/internal/video"
 )
 
 // Config says which cameras to open, how to share them and where.
@@ -60,8 +62,16 @@ func (c Capture) source() capture.Source {
 
 // Channel is one way to watch a camera.
 type Channel struct {
-	// Format is jpeg, the pictures as the camera gives them.
+	// Format is jpeg, the pictures as the camera gives them, or h264 or h265.
 	Format string `yaml:"format"`
+	// The rest is for h264 and h265. Size and FPS are the camera's unless said.
+	Size Size `yaml:"size"`
+	FPS  int  `yaml:"fps"`
+	// Bitrate is 6M unless said.
+	Bitrate Bitrate `yaml:"bitrate"`
+	// Encoder is auto, gpu, cpu or an encoder by FFmpeg's name. None said means auto: the
+	// graphics card if it can, or else the processor.
+	Encoder string `yaml:"encoder"`
 }
 
 // Size is a picture's width and height, written 1920x1080.
@@ -77,6 +87,26 @@ func (s *Size) UnmarshalText(text []byte) error {
 		return fmt.Errorf("size %q, want one as 1920x1080", text)
 	}
 	return nil
+}
+
+// Bitrate is bits a second, written 7M or 800k.
+type Bitrate int
+
+// UnmarshalText reads a bitrate.
+func (b *Bitrate) UnmarshalText(text []byte) error {
+	number, unit := string(text), 1.0
+	for suffix, value := range map[string]float64{"M": 1e6, "k": 1e3} {
+		if cut, ok := strings.CutSuffix(number, suffix); ok {
+			number, unit = cut, value
+			break
+		}
+	}
+	value, err := strconv.ParseFloat(number, 64)
+	if rate := value * unit; err == nil && rate >= 1 && rate <= float64(highestBitrate) {
+		*b = Bitrate(rate)
+		return nil
+	}
+	return fmt.Errorf("bitrate %q, want one as 7M or 800k", text)
 }
 
 // ReadConfig reads a configuration from a YAML file. It refuses words it does not know.
@@ -107,7 +137,13 @@ func decode(f *os.File, into any) error {
 	return nil
 }
 
-const defaultUDPPort = 8000
+const (
+	defaultUDPPort = 8000
+	defaultBitrate = Bitrate(6_000_000)
+	highestBitrate = Bitrate(1_000_000_000)
+	// longestCompressed is the most pixels a side of what common encoders take.
+	longestCompressed = 8192
+)
 
 var transports = []string{"tcp", "udp", "multicast"}
 
@@ -127,11 +163,15 @@ func (c Config) complete() (Config, error) {
 	if len(c.Cameras) == 0 {
 		return c, errors.New("no cameras")
 	}
+	cameras := make(map[string]CameraConfig, len(c.Cameras))
 	for name, camera := range c.Cameras {
-		if err := errors.Join(checkName(name), camera.check()); err != nil {
+		done, err := camera.complete()
+		if err := errors.Join(checkName(name), err); err != nil {
 			return c, fmt.Errorf("camera %q: %w", name, err)
 		}
+		cameras[name] = done
 	}
+	c.Cameras = cameras
 	return c, nil
 }
 
@@ -196,21 +236,51 @@ func checkName(name string) error {
 	return nil
 }
 
-func (c CameraConfig) check() error {
+func (c CameraConfig) complete() (CameraConfig, error) {
 	if err := c.Capture.source().Check(); err != nil {
-		return err
+		return c, err
 	}
+	channels := make(map[string]Channel, len(c.Channels))
 	for name, channel := range c.Channels {
-		if err := errors.Join(checkName(name), channel.check(c.Capture.Size)); err != nil {
-			return fmt.Errorf("channel %q: %w", name, err)
+		done, err := channel.complete(c.Capture)
+		if err := errors.Join(checkName(name), err); err != nil {
+			return c, fmt.Errorf("channel %q: %w", name, err)
 		}
+		channels[name] = done
 	}
-	return nil
+	c.Channels = channels
+	return c, nil
 }
 
-func (c Channel) check(camera Size) error {
-	if c.Format != "jpeg" {
-		return fmt.Errorf("format %q, want jpeg", c.Format)
+func (c Channel) complete(from Capture) (Channel, error) {
+	switch video.Codec(c.Format) {
+	case video.JPEG:
+		if c != (Channel{Format: c.Format}) {
+			return c, errors.New("jpeg goes as the camera gives it, with no other setting")
+		}
+		return c, jpegrtp.CheckSize(from.Size.Width, from.Size.Height)
+	case video.H264, video.H265:
+		if c.Size == (Size{}) {
+			c.Size = from.Size
+		}
+		c.FPS = cmp.Or(c.FPS, from.FPS)
+		c.Bitrate = cmp.Or(c.Bitrate, defaultBitrate)
+		c.Encoder = cmp.Or(c.Encoder, video.Auto)
+		return c, c.checkCompressed(from)
 	}
-	return jpegrtp.CheckSize(camera.Width, camera.Height)
+	return c, fmt.Errorf("format %q, want jpeg, h264 or h265", c.Format)
+}
+
+func (c Channel) checkCompressed(from Capture) error {
+	if c.FPS < 0 || c.FPS > from.FPS {
+		return fmt.Errorf("%d fps, and the camera gives %d", c.FPS, from.FPS)
+	}
+	if c.Bitrate < 0 || c.Bitrate > highestBitrate {
+		return fmt.Errorf("bitrate %d, want up to %d", c.Bitrate, highestBitrate)
+	}
+	w, h := c.Size.Width, c.Size.Height
+	if min(w, h) <= 0 || max(w, h) > longestCompressed || w%2 != 0 || h%2 != 0 {
+		return fmt.Errorf("%dx%d, want an even size of up to %d a side", w, h, longestCompressed)
+	}
+	return nil
 }
