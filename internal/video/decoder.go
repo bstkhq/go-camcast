@@ -22,6 +22,7 @@ type Decoder struct {
 	scaler scaler
 	count  int64
 	held   map[int64]time.Time // When the good pictures that have not come out were captured.
+	never  int                 // How many of them never will.
 }
 
 // reordered is more pictures than a decoder may hold to put them in order.
@@ -98,25 +99,49 @@ func (d *Decoder) decode(data []byte, captured time.Time) (number int64, err err
 	sent := d.count
 	d.count++
 	if err := d.feed.send(d.codec, data, sent); err != nil {
-		// Those that had not come out never will.
-		avcodec.FlushBuffers(d.codec)
-		clear(d.held)
+		d.Flush()
 		return -1, err
 	}
-	maps.DeleteFunc(d.held, func(held int64, _ time.Time) bool { return held <= sent-reordered })
+	maps.DeleteFunc(d.held, func(held int64, _ time.Time) bool {
+		old := held <= sent-reordered
+		if old {
+			d.never++
+		}
+		return old
+	})
 	d.held[sent] = captured
 	for number = -1; ; {
 		if err := avcodec.ReceiveFrame(d.codec, d.spare); err != nil {
 			if avutil.IsAgain(err) {
 				return number, nil
 			}
+			delete(d.held, sent) // The error counts it.
+			d.Flush()
 			return -1, err
 		}
 		// A broken picture of H.265 comes out with the next one, though it was refused.
 		if ready := avutil.GetFramePTS(d.spare); d.holds(ready) {
+			if number >= 0 { // A newer one takes its place.
+				delete(d.held, number)
+				d.never++
+			}
 			number, d.frame, d.spare = ready, d.spare, d.frame
 		}
 	}
+}
+
+// Flush forgets the good pictures that have not come out, which never will.
+func (d *Decoder) Flush() {
+	avcodec.FlushBuffers(d.codec)
+	d.never += len(d.held)
+	clear(d.held)
+}
+
+// Dropped returns how many good pictures went in and will never come out, since it was asked
+// the last time.
+func (d *Decoder) Dropped() (pictures int) {
+	pictures, d.never = d.never, 0
+	return pictures
 }
 
 func (d *Decoder) holds(number int64) bool {

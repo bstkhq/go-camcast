@@ -245,7 +245,8 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	go func() { ended <- conn.Wait() }()
 	err = c.decode(ctx, &reader{Decoder: decoder, good: described, proven: &t.proven, skip: c.skip}, pictures, ended)
 	conn.Close() // Nothing more comes after it.
-	c.skip(t.left() + pictures.left())
+	decoder.Flush()
+	c.skip(t.left() + pictures.left() + decoder.Dropped())
 	return err
 }
 
@@ -316,7 +317,9 @@ func (r *reader) read(p compressed) (*image.RGBA, time.Time, error) {
 }
 
 func (r *reader) with(parameters known, p compressed) (*image.RGBA, time.Time, error) {
-	return r.Decode(slices.Concat(join(parameters.units()), p.data), p.captured)
+	picture, captured, err := r.Decode(slices.Concat(join(parameters.units()), p.data), p.captured)
+	r.skip(r.Dropped())
+	return picture, captured, err
 }
 
 func (c *Client) show(painted *image.RGBA, captured time.Time) {

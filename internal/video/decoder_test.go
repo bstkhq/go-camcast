@@ -223,35 +223,103 @@ func TestPicturesOutOfOrderKeepTheirTimes(t *testing.T) {
 	}
 }
 
-func TestADecoderForgetsWhatNeverComesOut(t *testing.T) {
-	pictures(t, JPEG)
-	d, err := NewDecoder(H264)
+// The file has ten of the same pictures, and a whole one each five. The decoder holds two, so
+// that the next whole one brings out both:
+//
+//	ffmpeg -f lavfi -i "color=black:s=320x180:r=30,geq=lum='40+40*mod(N,5)':cb=128:cr=128" \
+//	  -frames:v 10 -pix_fmt yuv420p -c:v libx265 -x265-params \
+//	  bframes=3:b-adapt=0:b-pyramid=1:keyint=5:min-keyint=5:open-gop=0:scenecut=0:info=0 \
+//	  reordered.h265
+func TestOnlyTheNewestOfTwoPicturesIsGiven(t *testing.T) {
+	pictures(t, H265) // It skips the test without FFmpeg.
+	d, err := NewDecoder(H265)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	sent := split(t, "reordered.h264", H264)
-	for range 100 {
-		if m, _, err := d.Decode(sent[0], time.Now()); m != nil || err != nil {
-			t.Fatalf("a picture out of order gave %v and %v, want that it waits", m, err)
+	var out []int64
+	for i, data := range split(t, "reordered.h265", H265) {
+		m, captured, err := d.Decode(data, time.Unix(int64(i), 0))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if m, _, err := d.Decode(sent[1][:len(sent[1])/2], time.Now()); m != nil || err == nil {
-			t.Fatalf("half a picture gave %v and no error", m)
+		if m != nil {
+			out = append(out, captured.Unix())
+		}
+	}
+	if dropped := d.Dropped(); !slices.Equal(out, []int64{0, 3, 2, 1, 5, 8, 7}) || dropped != 1 {
+		t.Errorf("pictures %v came out and %d were dropped, want 0 3 2 1 5 8 7 and the one between 2 and 1", out, dropped)
+	}
+	d.Flush()
+	if held, again := d.Dropped(), d.Dropped(); held != 2 || again != 0 {
+		t.Errorf("%d and then %d were dropped at the end, want the two that waited, once", held, again)
+	}
+}
+
+func TestADecoderForgetsWhatNeverComesOut(t *testing.T) {
+	pictures(t, H265)
+	d, err := NewDecoder(H265)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	sent := split(t, "reordered.h265", H265)
+	for _, whole := range []int{0, 5} {
+		// Its second bit tells the decoder to forget the pictures that have not come out.
+		sent[whole][bytes.LastIndex(sent[whole], []byte{0, 0, 0, 1})+6] ^= 0x40
+	}
+	out, dropped := 0, 0
+	for range 20 {
+		for _, data := range sent {
+			m, _, err := d.Decode(data, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m != nil {
+				out++
+			}
+			dropped += d.Dropped()
 		}
 	}
 	if n := len(d.held); n > reordered {
 		t.Errorf("it remembers %d pictures, want %d at most", n, reordered)
 	}
-	given := 0
-	for _, data := range sent {
-		if m, _, err := d.Decode(data, time.Now()); err != nil {
-			t.Fatal(err)
-		} else if m != nil {
-			given++
-		}
+	if d.Flush(); out != 120 || out+dropped+d.Dropped() != 200 {
+		t.Errorf("%d pictures came out and %d were dropped before the end, want 120 of 200 and the rest", out, dropped)
 	}
-	if given < 4 {
-		t.Errorf("%d pictures of 7 after that", given)
+}
+
+func TestEachPictureComesOutFailsOrIsDropped(t *testing.T) {
+	for file, codec := range map[string]Codec{"shades.h264": H264, "shades.h265": H265, "reordered.h264": H264, "reordered.h265": H265} {
+		t.Run(file, func(t *testing.T) {
+			pictures(t, codec) // Skips without FFmpeg.
+			all := split(t, file, codec)
+			for broken := range 1 << 6 { // Each way to break some of six.
+				d, err := NewDecoder(codec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, failed := 0, 0
+				for i := range 6 {
+					data := all[i]
+					if broken>>i&1 == 1 {
+						data = data[:len(data)*2/3]
+					}
+					m, _, err := d.Decode(data, time.Time{})
+					if m != nil {
+						out++
+					}
+					if err != nil {
+						failed++
+					}
+				}
+				d.Flush()
+				if dropped := d.Dropped(); out+failed+dropped != 6 {
+					t.Errorf("broken %06b: %d came out, %d failed and %d were dropped, of 6", broken, out, failed, dropped)
+				}
+				d.Close()
+			}
+		})
 	}
 }
 

@@ -504,6 +504,51 @@ func TestAPictureThatWasOnItsWayAsTheConnectionEndedIsCounted(t *testing.T) {
 	}
 }
 
+func TestAPictureThatNeverComesOutOfTheDecoderIsCounted(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("../internal/video/testdata/reordered.h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var units h264.AnnexB
+	if err := units.Unmarshal(data); err != nil {
+		t.Fatal(err)
+	}
+	pictures := [][][]byte{nil} // Each with what comes before it.
+	for _, unit := range units {
+		last := len(pictures) - 1
+		if pictures[last] = append(pictures[last], unit); unit[0]&31 <= 5 {
+			pictures = append(pictures, nil)
+		}
+	}
+	pictures = pictures[:len(pictures)-1]
+	for name, c := range map[string]struct {
+		sent    [][][]byte
+		skipped uint64
+	}{
+		"as the connection ends": {pictures, 1},
+		"before a broken one":    {append(slices.Clone(pictures), [][]byte{{0x65, 0x80}}), 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			address, camera := serveOther(t, "h264")
+			watcher := watch(t, address, client.TCP)
+			wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
+			camera.sent = c.sent
+			camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+				if i >= len(c.sent) {
+					return nil
+				}
+				return packets
+			})
+			wait(t, "another connection", func() bool { return watcher.Stats().Connections == 2 })
+			if stats := watcher.Stats(); stats.Pictures != 6 || stats.Skipped != c.skipped {
+				t.Errorf("%+v, want six pictures and %d skipped", stats, c.skipped)
+			}
+		})
+	}
+}
+
 func TestAPictureHasItsOwnTimeWhenTheNextOneEndsIt(t *testing.T) {
 	t.Parallel()
 	address, camera := serveOther(t, "h264")
