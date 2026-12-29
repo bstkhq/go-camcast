@@ -28,6 +28,7 @@ import (
 	"github.com/pion/rtp"
 
 	"github.com/bstkhq/go-camcast/client"
+	"github.com/bstkhq/go-camcast/internal/video"
 	"github.com/bstkhq/go-camcast/server"
 )
 
@@ -72,30 +73,48 @@ func config(t *testing.T) server.Config {
 	return server.Config{
 		Listen: fmt.Sprintf("%s:%d", address, port), UDPPort: port,
 		Cameras: map[string]server.CameraConfig{"room": {
-			Capture:  server.Capture{Device: "file:" + recording(t, color.RGBA{200, 40, 40, 255}), Size: server.Size{Width: 320, Height: 240}, FPS: 30},
-			Channels: map[string]server.Channel{"original": {Format: "jpeg"}},
+			Capture: server.Capture{Device: "file:" + recording(t, color.RGBA{200, 40, 40, 255}), Size: server.Size{Width: 320, Height: 240}, FPS: 30},
+			Channels: map[string]server.Channel{
+				"original": {Format: "jpeg"},
+				"h264":     {Format: "h264", Encoder: "cpu"},
+				"h265":     {Format: "h265", Encoder: "cpu"},
+			},
 		}},
 	}
 }
 
+func needFFmpeg(t *testing.T) {
+	t.Helper()
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
+}
+
+// serve opens a server whose camera gives pictures already.
 func serve(t *testing.T, c server.Config) *server.Server {
 	t.Helper()
+	needFFmpeg(t)
 	s, err := server.Open(c, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
+	wait(t, "picture of the camera", func() bool {
+		_, ok := s.Camera("room").Latest()
+		return ok
+	})
 	return s
 }
 
 func watch(t *testing.T, address string, transport client.Transport) *client.Client {
 	t.Helper()
+	needFFmpeg(t)
 	c, err := client.Open(address, client.Options{Transport: transport, Log: quiet})
 	if err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal(err)
-		}
-		t.Skipf("needs FFmpeg's libraries: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
 	return c
@@ -113,11 +132,15 @@ func wait(t *testing.T, what string, done func() bool) {
 
 func TestClientSeesWhatTheCameraSees(t *testing.T) {
 	t.Parallel()
-	c := config(t)
-	serve(t, c)
-	for name, transport := range map[string]client.Transport{"tcp": client.TCP, "udp": client.UDP} {
-		t.Run(name, func(t *testing.T) {
-			watcher := watch(t, "rtsp://"+c.Listen+"/room/original", transport)
+	served := config(t)
+	serve(t, served)
+	address := served.Listen
+	for _, c := range []struct {
+		channel   string
+		transport client.Transport
+	}{{"original", client.TCP}, {"original", client.UDP}, {"h264", client.TCP}, {"h264", client.UDP}, {"h265", client.TCP}, {"h265", client.UDP}} {
+		t.Run(fmt.Sprint(c.channel, " ", c.transport), func(t *testing.T) {
+			watcher := watch(t, "rtsp://"+address+"/room/"+c.channel, c.transport)
 			var p client.Picture
 			wait(t, "picture with its time", func() bool {
 				var ok bool
@@ -190,7 +213,8 @@ type other struct {
 	stream *gortsplib.ServerStream
 	media  *description.Media
 	encode func([][]byte) ([]*rtp.Packet, error)
-	sent   [][][]byte // The units of each picture.
+	sent   [][][]byte    // The units of each picture.
+	waits  time.Duration // Before it answers that it plays.
 }
 
 func (o *other) OnDescribe(*gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
@@ -202,6 +226,7 @@ func (o *other) OnSetup(*gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *go
 }
 
 func (o *other) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	time.Sleep(o.waits)
 	return &base.Response{StatusCode: base.StatusOK}, nil
 }
 
@@ -617,6 +642,18 @@ func TestClientWaitsForAWholePictureForAsLongAsOthersCome(t *testing.T) {
 	wait(t, "pictures again", func() bool { return watcher.Stats().Pictures >= 20 })
 	if stats := watcher.Stats(); stats.Connections != 1 || stats.Skipped < back/2 {
 		t.Errorf("%+v, want more than %d skipped and the first connection still", stats, back/2)
+	}
+}
+
+func TestClientWaitsForAServerThatHasNoGoodPictureYet(t *testing.T) {
+	t.Parallel()
+	address, camera := serveOther(t, "h264")
+	camera.waits = 5 * time.Second // The most that this library's server takes.
+	watcher := watch(t, address, client.TCP)
+	camera.send(t, untouched)
+	wait(t, "a picture", func() bool { return watcher.Stats().Pictures > 0 })
+	if n := watcher.Stats().Connections; n != 1 {
+		t.Errorf("%d connections, want 1", n)
 	}
 }
 

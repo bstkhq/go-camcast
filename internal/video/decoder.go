@@ -57,7 +57,7 @@ func (d *Decoder) open(codec Codec) error {
 		options["threads"], options["thread_type"], options["flags"] = "4", "slice", "low_delay"
 	}
 	var err error
-	if d.codec, err = open(found, options); err != nil {
+	if d.codec, err = open(found, func(avcodec.Context) {}, options); err != nil {
 		return err
 	}
 	if d.frame, d.spare = avutil.FrameAlloc(), avutil.FrameAlloc(); d.frame == nil || d.spare == nil {

@@ -39,6 +39,7 @@ func TestPicturesLeaveSpreadAndOnTime(t *testing.T) {
 type counter struct {
 	mu      sync.Mutex
 	packets []rtp.Packet
+	told    bool // Of new parameters.
 }
 
 func (c *counter) WritePacketRTPWithNTP(_ *description.Media, packet *rtp.Packet, _ time.Time) error {
@@ -48,23 +49,30 @@ func (c *counter) WritePacketRTPWithNTP(_ *description.Media, packet *rtp.Packet
 	return nil
 }
 
-// during is how many packets come in a while.
-func (c *counter) during(d time.Duration) int {
-	c.mu.Lock()
-	before := len(c.packets)
-	c.mu.Unlock()
-	time.Sleep(d)
+func (c *counter) ReloadDesc() { c.told = true }
+
+func (c *counter) count() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.packets) - before
+	return len(c.packets)
 }
 
-func TestAChannelStopsAWhileAfterTheLastViewerAndGoesOnWithTheNext(t *testing.T) {
+// during is how many packets come in a while.
+func (c *counter) during(d time.Duration) int {
+	before := c.count()
+	time.Sleep(d)
+	return c.count() - before
+}
+
+func TestAChannelStopsWithTheLastViewerAndGoesOnWithTheNext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		log := slog.New(slog.DiscardHandler)
 		camera := newCamera(ctx, "room", Capture{"test:", Size{64, 48}, 10}, log)
-		c := newChannel("room/original", camera, log)
+		c := newChannel("room/original", camera, Channel{Format: "jpeg"}, log)
+		if err := c.prepare(); err != nil {
+			t.Fatal(err)
+		}
 		out := &counter{}
 		var workers sync.WaitGroup
 		workers.Go(camera.run)
@@ -76,20 +84,16 @@ func TestAChannelStopsAWhileAfterTheLastViewerAndGoesOnWithTheNext(t *testing.T)
 			t.Errorf("%d packets with nobody watching", n)
 		}
 		first, second := &gortsplib.ServerSession{}, &gortsplib.ServerSession{}
-		c.join(first, viewer{protocol: gortsplib.ProtocolUDP})
-		c.join(first, viewer{protocol: gortsplib.ProtocolUDP}) // It played twice.
+		c.join(first, newViewer("", "", gortsplib.ProtocolUDP, nil))
+		c.join(first, newViewer("", "", gortsplib.ProtocolUDP, nil)) // It played twice.
 		if n := out.during(time.Minute); n < 590 {
 			t.Errorf("%d packets in a minute with a viewer, want 600", n)
 		}
 		c.leave(first, nil)
-		if n := out.during(linger); n < 25 {
-			t.Errorf("%d packets just after the viewer left, who may come back", n)
+		if n := out.during(time.Minute); n > 1 {
+			t.Errorf("%d packets after the viewer left, want the last picture at most", n)
 		}
-		out.during(linger)
-		if n := out.during(time.Minute); n > 0 {
-			t.Errorf("%d packets long after the viewer left", n)
-		}
-		c.join(second, viewer{protocol: gortsplib.ProtocolTCP})
+		c.join(second, newViewer("", "", gortsplib.ProtocolTCP, nil))
 		if n := out.during(10 * time.Second); n < 95 {
 			t.Errorf("%d packets in 10 s with another viewer, want 100", n)
 		}
@@ -113,18 +117,22 @@ func TestEachChannelHasItsMulticastAddress(t *testing.T) {
 			}
 		}
 	}
-	h := &handler{streams: map[string]*gortsplib.ServerStream{}, groups: s.groups(), channels: map[string]*channel{"room/a": newChannel("room/a", nil, slog.Default())}}
+	h := &handler{streams: map[string]*gortsplib.ServerStream{}, groups: s.groups(), channels: map[string]*channel{"room/a": newChannel("room/a", nil, Channel{Format: "jpeg"}, slog.Default())}}
 	service := &gortsplib.Server{Handler: h, RTSPAddress: "127.0.0.1:0"}
 	defer service.Close()
-	if err := h.start(service); err != nil {
+	if err := service.Start(); err != nil {
 		t.Fatal(err)
 	}
-	for _, to := range h.streams["room/a"].MulticastParams {
+	stream, err := h.open(service, "room/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range stream.MulticastParams {
 		if to.IP.String() != "239.1.1.253" {
 			t.Errorf("the stream goes to %v", to.IP)
 		}
 	}
-	if n := len(h.streams["room/a"].MulticastParams); n != 1 {
+	if n := len(stream.MulticastParams); n != 1 {
 		t.Errorf("%d addresses for the only video", n)
 	}
 }

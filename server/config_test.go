@@ -17,6 +17,11 @@ cameras:
       original: {format: jpeg}
 `
 
+const compressed = usual + `
+      vlc: {format: h264, bitrate: 7M}
+      recorder: {format: h265, size: 1280x720, fps: 15, bitrate: 800k, encoder: cpu}
+`
+
 func read(t *testing.T, text string) (Config, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "camcast.yml")
@@ -30,6 +35,15 @@ func read(t *testing.T, text string) (Config, error) {
 	return c.complete()
 }
 
+func TestABitrateIsTheSameInAnyUnit(t *testing.T) {
+	for text, want := range map[string]Bitrate{"1001": 1001, "1.001k": 1001, "1000001": 1000001, "1.000001M": 1000001, "7M": 7000000, "800k": 800000} {
+		var got Bitrate
+		if err := got.UnmarshalText([]byte(text)); err != nil || got != want {
+			t.Errorf("%s is %d, want %d, with %v", text, got, want, err)
+		}
+	}
+}
+
 func TestConfigFillsWhatIsNotSaid(t *testing.T) {
 	c, err := read(t, usual)
 	if err != nil {
@@ -40,6 +54,48 @@ func TestConfigFillsWhatIsNotSaid(t *testing.T) {
 	}
 	if strings.Join(c.Transports, " ") != "tcp udp" || c.UDPPort != 8000 || c.UsersFile != "" {
 		t.Errorf("transports %v, UDP port %d and users %q, want tcp udp, 8000 and none", c.Transports, c.UDPPort, c.UsersFile)
+	}
+}
+
+func TestACompressedChannelIsAsTheCameraUnlessSaid(t *testing.T) {
+	c, err := read(t, compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := c.Cameras["room"].Channels
+	for name, want := range map[string]Channel{
+		"original": {Format: "jpeg"},
+		"vlc":      {"h264", Size{1920, 1080}, 30, 7_000_000, "auto"},
+		"recorder": {"h265", Size{1280, 720}, 15, 800_000, "cpu"},
+	} {
+		if got := channels[name]; got != want {
+			t.Errorf("%s = %+v, want %+v", name, got, want)
+		}
+	}
+}
+
+func TestCompressedChannelsThatCannotWorkAreRefused(t *testing.T) {
+	for name, c := range map[string]struct{ old, new, want string }{
+		"jpeg resized":       {"format: jpeg", "format: jpeg, size: 640x480", "no other setting"},
+		"faster than camera": {"fps: 15", "fps: 60", "camera gives 30"},
+		"no speed":           {"fps: 15", "fps: -1", "-1 fps"},
+		"bad bitrate":        {"7M", "fast", "bitrate"},
+		"endless bitrate":    {"7M", "infM", "bitrate"},
+		"no number":          {"7M", "nan", "bitrate"},
+		"huge bitrate":       {"7M", "7000M", "bitrate"},
+		"negative bitrate":   {"7M", "-7M", "bitrate"},
+		"odd size":           {"1280x720", "1281x720", "even"},
+		"huge size":          {"1280x720", "8194x720", "8192"},
+	} {
+		if _, err := read(t, strings.Replace(compressed, c.old, c.new, 1)); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %v, want one about %q", name, err, c.want)
+		}
+	}
+	// A program may write what a file cannot say.
+	for _, c := range []Channel{{Format: "h264", Bitrate: -1}, {Format: "h264", Bitrate: 2_000_000_000}, {Format: "h264", Size: Size{0, 720}}} {
+		if _, err := c.complete(Capture{"test:", Size{1280, 720}, 30}); err == nil {
+			t.Errorf("%+v was taken", c)
+		}
 	}
 }
 

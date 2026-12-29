@@ -24,6 +24,9 @@ import (
 // queue is how many packets wait for a slow viewer: over half a second of 1080p JPEG.
 const queue = 4096
 
+// recheck is how long the server waits before it tries again a channel that cannot work.
+const recheck = 10 * time.Second
+
 // Server shares cameras.
 type Server struct {
 	config   Config
@@ -36,7 +39,7 @@ type Server struct {
 }
 
 // Open starts the cameras and RTSP, and returns before either is ready: what fails is
-// logged and tried again each second. It fails only for a configuration that cannot work.
+// logged and tried again, each second or, an encoder, each ten. It fails only for a configuration that cannot work.
 // A nil log means slog's default.
 func Open(config Config, log *slog.Logger) (*Server, error) {
 	config, err := config.complete()
@@ -54,9 +57,9 @@ func Open(config Config, log *slog.Logger) (*Server, error) {
 	s := &Server{config: config, users: users, log: log, cancel: cancel, cameras: map[string]*Camera{}, channels: map[string]*channel{}}
 	for name, camera := range config.Cameras {
 		s.cameras[name] = newCamera(ctx, name, camera.Capture, log)
-		for channel := range camera.Channels {
+		for channel, c := range camera.Channels {
 			path := name + "/" + channel
-			s.channels[path] = newChannel(path, s.cameras[name], log)
+			s.channels[path] = newChannel(path, s.cameras[name], c, log)
 		}
 		s.workers.Go(s.cameras[name].run)
 	}
@@ -132,20 +135,25 @@ func (s *Server) serve(ctx context.Context) {
 
 // listen serves until ctx ends or RTSP fails.
 func (s *Server) listen(ctx context.Context) error {
-	h := &handler{users: s.users, channels: s.channels, streams: map[string]*gortsplib.ServerStream{}}
+	ctx, cancel := context.WithCancel(ctx)
+	h := &handler{stop: ctx.Done(), entering: map[*gortsplib.ServerConn]*viewer{}, users: s.users, channels: s.channels, streams: map[string]*gortsplib.ServerStream{}}
 	service := s.service(h)
-	err := h.start(service)
+	err := service.Start()
 	defer service.Close()
 	if err != nil {
+		cancel()
 		return err
 	}
-	ctx, cancel := context.WithCancel(ctx)
 	defer context.AfterFunc(ctx, service.Close)()
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
-	for path, stream := range h.streams {
-		workers.Go(func() { s.channels[path].run(ctx, stream) })
+	for path, c := range s.channels {
+		workers.Go(func() {
+			if stream := h.share(ctx, service, path); stream != nil {
+				c.run(ctx, stream)
+			}
+		})
 	}
 	s.log.Info("serving", "address", s.config.Listen, "transports", s.config.Transports, "password", s.users != nil)
 	return service.Wait()
@@ -199,28 +207,48 @@ type handler struct {
 	tcp      bool
 	groups   map[string]gortsplib.StreamMediaMulticastParams // By path, for multicast.
 
-	mu      sync.Mutex
-	streams map[string]*gortsplib.ServerStream
+	stop <-chan struct{} // Closed as the service ends.
+
+	mu       sync.Mutex
+	streams  map[string]*gortsplib.ServerStream
+	entering map[*gortsplib.ServerConn]*viewer // Those whose turn came, until they are told.
 }
 
-// start starts a service and gives each channel its stream. Until then nobody is answered.
-func (h *handler) start(service *gortsplib.Server) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if err := service.Start(); err != nil {
-		return err
-	}
-	for path, c := range h.channels {
-		stream := &gortsplib.ServerStream{Server: service, Desc: &description.Session{Medias: []*description.Media{c.media}}}
-		if group, ok := h.groups[path]; ok {
-			stream.MulticastParams = map[*description.Media]gortsplib.StreamMediaMulticastParams{c.media: group}
+// share lets viewers find a channel, and returns the stream it writes to. One that cannot
+// work, as with an encoder that is not here, is tried again now and then until ctx ends, and
+// the others do not wait for it.
+func (h *handler) share(ctx context.Context, service *gortsplib.Server, path string) *gortsplib.ServerStream {
+	c := h.channels[path]
+	for last := ""; ctx.Err() == nil; sleep(ctx, recheck) {
+		stream, err := h.open(service, path)
+		if err == nil {
+			return stream
 		}
-		if err := stream.Initialize(); err != nil {
-			return err
+		if err.Error() != last {
+			last = err.Error()
+			c.log.Error("channel unavailable, trying now and then", "error", err)
 		}
-		h.streams[path] = stream
 	}
 	return nil
+}
+
+// open prepares a channel and gives it a stream, which viewers can find from then on.
+func (h *handler) open(service *gortsplib.Server, path string) (*gortsplib.ServerStream, error) {
+	c := h.channels[path]
+	if err := c.prepare(); err != nil {
+		return nil, err
+	}
+	stream := &gortsplib.ServerStream{Server: service, Desc: &description.Session{Medias: []*description.Media{c.media}}}
+	if group, ok := h.groups[path]; ok {
+		stream.MulticastParams = map[*description.Media]gortsplib.StreamMediaMulticastParams{c.media: group}
+	}
+	if err := stream.Initialize(); err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.streams[path] = stream
+	return stream, nil
 }
 
 // find returns the stream of a path, for a viewer that may watch it.
@@ -264,13 +292,37 @@ func (h *handler) OnSetup(c *gortsplib.ServerHandlerOnSetupCtx) (*base.Response,
 	return h.find(c.Conn, c.Request, c.Path)
 }
 
-// OnPlay implements gortsplib.ServerHandlerOnPlay.
+// OnPlay implements gortsplib.ServerHandlerOnPlay. It answers when there is a picture that the
+// viewer can begin with.
 func (h *handler) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
-	if channel := h.channel(c.Session); channel != nil {
-		user, _ := c.Conn.UserData().(string)
-		channel.join(c.Session, viewer{c.Conn.NetConn().RemoteAddr().String(), user, c.Session.Transport().Protocol, time.Now()})
+	channel := h.channel(c.Session)
+	if channel == nil {
+		return &base.Response{StatusCode: base.StatusNotFound}, nil
 	}
+	user, _ := c.Conn.UserData().(string)
+	v := newViewer(c.Conn.NetConn().RemoteAddr().String(), user, c.Session.Transport().Protocol, c.Session.Close)
+	channel.join(c.Session, v)
+	if !v.wait(h.stop) {
+		channel.leave(c.Session, errors.New("no picture to begin with"))
+		return &base.Response{StatusCode: base.StatusServiceUnavailable}, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.entering[c.Conn] = v
 	return &base.Response{StatusCode: base.StatusOK}, nil
+}
+
+// OnResponse implements gortsplib.ServerHandlerOnResponse. A viewer that is told to play gets
+// from then on what the channel sends. One that took too long is told that it cannot.
+func (h *handler) OnResponse(conn *gortsplib.ServerConn, response *base.Response) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if v, ok := h.entering[conn]; ok {
+		delete(h.entering, conn)
+		if !v.sit() {
+			*response = base.Response{StatusCode: base.StatusServiceUnavailable, Header: base.Header{"CSeq": response.Header["CSeq"]}}
+		}
+	}
 }
 
 // OnPause implements gortsplib.ServerHandlerOnPause.
