@@ -6,12 +6,44 @@ low latency.
 An operating system gives a webcam to one program at a time. That program opens it with this
 library and goes on using its pictures, while others watch the same camera over the network.
 
+This project includes:
+
+- `server`: opens each camera once, gives its pictures to your program and serves them on as
+  many channels as you say: the camera's own JPEGs, untouched, or H.264 and H.265.
+- `client`: watches a channel, gives the newest picture and connects again on its own.
+- `cmd/camcast`: the server on its own, with a YAML file, for a computer where no other
+  program uses the camera.
+- `cmd/camwatch`: the client on its own, to measure pictures a second, delay and losses.
+
 It does not record, and has no sound, motion detection or web player. It is no general media
 server either: to take in streams, turn them into other protocols or record them, use
 [MediaMTX](https://github.com/bluenviron/mediamtx).
 
-**It is being built.** What is here is the library, its server and its client. The
-[issues](https://github.com/bstkhq/go-camcast/issues) say what comes next.
+## Try it without a camera
+
+It needs Go and FFmpeg, as [below](#install).
+
+```sh
+git clone https://github.com/bstkhq/go-camcast && cd go-camcast
+go run ./examples/server      # shares a test picture that moves, until Ctrl+C
+```
+
+Then watch it, from another terminal:
+
+```sh
+ffplay rtsp://127.0.0.1:8554/room/live      # or VLC: Media, Open Network Stream
+go run ./cmd/camwatch rtsp://127.0.0.1:8554/room/live      # pictures a second and delay
+cd examples/viewer && go run . rtsp://127.0.0.1:8554/room/original      # in a window
+```
+
+- [`examples/server`](examples/server) is a program that uses the camera and shares it. Give
+  it a webcam with `-device /dev/video0`, or on Windows with the camera's name.
+- [`examples/viewer`](examples/viewer) shows a channel in a window, with
+  [Ebitengine](https://ebitengine.org), which on Linux needs a C compiler and
+  [some packages](https://ebitengine.org/en/documents/install.html). It is a module of its
+  own, so the library does not depend on Ebitengine.
+- [`cmd/camcast/camcast.yml`](cmd/camcast/camcast.yml) is the same for the server on its own:
+  `go run ./cmd/camcast cmd/camcast/camcast.yml`.
 
 ## Install
 
@@ -81,7 +113,7 @@ it as a connection begins; other cameras may take some seconds, or never do.
 
 ## Configuration
 
-`server.ReadConfig` reads the same from a YAML file:
+`cmd/camcast` reads it from a YAML file, and so does `server.ReadConfig`:
 
 ```yaml
 listen: "192.168.1.20:8554"
@@ -171,6 +203,7 @@ on its channel, because the packets of a picture leave spread.
 - In H.264 only an IDR picture is taken for a whole one. With a camera that seldom sends one, the
   client shows nothing until it comes, as a connection begins or after a loss.
 - The video is not encrypted. Use a private network.
+- It has been tried with VLC, ffplay and its own client, not yet with an NVR.
 - A viewer over UDP that vanishes without a goodbye gets pictures for 20 s more. Over TCP it
   is noticed at once, or after 10 s if it hangs.
 - A computer that stops for a moment sends the pictures that waited, and the delay comes back.
@@ -185,6 +218,7 @@ on its channel, because the packets of a picture leave spread.
 
 ```sh
 go test -race ./...
+cd examples/viewer && go test ./...      # opens a window
 ```
 
 No camera is needed. Tests that need FFmpeg's libraries skip without them.
