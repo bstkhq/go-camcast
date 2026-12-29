@@ -1,7 +1,9 @@
 package client
 
 import (
+	"runtime"
 	"testing"
+	"weak"
 
 	"github.com/bstkhq/go-camcast/internal/video"
 )
@@ -38,6 +40,23 @@ func TestQueueOfASlowDecoderStartsAgainAtAWholePicture(t *testing.T) {
 	if got := names(q); got != "C" || skipped != 41 {
 		t.Errorf("gave %q and skipped %d, want C and 41", got, skipped)
 	}
+}
+
+func TestQueueForgetsWhatItSkips(t *testing.T) {
+	q := newQueue(video.H264)
+	var pictures []weak.Pointer[byte]
+	for i := range 31 {
+		data := make([]byte, 32<<10)
+		pictures = append(pictures, weak.Make(&data[0]))
+		q.push(compressed{data: data, whole: i == 0})
+	}
+	runtime.GC()
+	for i, p := range pictures {
+		if p.Value() != nil {
+			t.Errorf("picture %d is kept", i)
+		}
+	}
+	runtime.KeepAlive(q)
 }
 
 func TestQueueOfJPEGKeepsOnlyTheNewest(t *testing.T) {

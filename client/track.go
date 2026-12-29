@@ -1,6 +1,7 @@
 package client
 
 import (
+	"cmp"
 	"errors"
 	"slices"
 
@@ -14,7 +15,7 @@ import (
 	"github.com/bstkhq/go-camcast/internal/video"
 )
 
-// largest is more bytes than a picture has.
+// largest is more bytes than a picture has, with all that goes with it.
 const largest = 16 << 20
 
 // track is how a channel's packets become pictures for the decoder. It gathers the packets of
@@ -24,17 +25,43 @@ type track struct {
 	format format.Format
 	// unpacker returns what gives the units of one picture. It is new for each.
 	unpacker func() (unpack, error)
-	// whole reports whether a unit begins a picture that needs no other.
-	whole func(unit []byte) bool
-	// slice reports whether a unit has a part of a picture, and not only what comes with it.
-	slice func(unit []byte) bool
-	// parameters are what the decoder needs before the first picture, for the servers that
-	// do not send them with it.
+	syntax   syntax
+	// parameters are what the decoder needs before a picture, for the servers that do not
+	// send them with each whole one. They are the newest ones that came.
 	parameters [][]byte
 
 	open    gathered
 	missing bool     // Packets were lost since the last picture ended.
 	loose   [][]byte // Units that came without a picture and go with the next one.
+}
+
+// syntax is how a codec tells its units apart. That of JPEG is empty.
+type syntax struct {
+	kind func(unit []byte) byte
+	head int // The bytes before the unit's own.
+	// The first and the last kind of each: a part of a picture, a part of one that needs no
+	// other, and parameters.
+	slice, whole, parameters [2]byte
+	// others are the first bytes of the units that may come between two pictures, with the
+	// size of the unit, or 0 for any.
+	others map[byte]int
+}
+
+func (s syntax) is(unit []byte, kinds [2]byte) bool {
+	return kinds[0] <= s.kind(unit) && s.kind(unit) <= kinds[1]
+}
+
+// begins reports whether a unit begins a picture that needs no other. Both codecs say in the
+// same bit, after the head, whether a slice is the first one of its picture.
+func (s syntax) begins(unit []byte) bool {
+	return s.is(unit, s.whole) && len(unit) > s.head && unit[s.head]&0x80 != 0
+}
+
+// between reports whether a unit may come without a picture. One that may not is a damaged
+// part of a picture.
+func (s syntax) between(unit []byte) bool {
+	size, ok := s.others[unit[0]]
+	return s.is(unit, s.parameters) || ok && (size == 0 || size == len(unit))
 }
 
 // unpack takes a packet, and gives the units of a picture with its last one.
@@ -71,7 +98,7 @@ func (t *track) add(p *rtp.Packet) []arrived {
 	if len(t.open.packets) > 0 && t.open.packets[0].Timestamp != p.Timestamp {
 		out = t.end(out)
 	}
-	if t.open.size += len(p.Payload); t.open.size > largest {
+	if t.open.size += len(p.Payload); t.open.size+size(t.loose) > largest {
 		t.open.damaged, t.open.packets = true, nil
 	}
 	t.open.packets = append(t.open.packets, p)
@@ -81,25 +108,53 @@ func (t *track) add(p *rtp.Packet) []arrived {
 	return out
 }
 
-// end adds the open picture to the others. What has no part of a picture waits for the next.
+// end adds the open picture to the others. What may come without one waits for the next.
 func (t *track) end(out []arrived) []arrived {
-	open, missing := t.open, t.missing
-	t.open, t.missing = gathered{}, false
+	open, loose, missing := t.open, t.loose, t.missing
+	t.open, t.loose, t.missing = gathered{}, nil, false
 	picture := arrived{missing: missing, at: open.packets[0].Timestamp}
 	units, err := t.read(open)
 	if err != nil {
-		t.loose = nil
 		return append(out, picture)
 	}
-	units = append(t.loose, units...)
-	if !slices.ContainsFunc(units, t.slice) && len(units) < 64 {
+	if t.codec == video.JPEG {
+		picture.whole, picture.data = true, units[0]
+		return append(out, picture)
+	}
+	t.learn(units)
+	units = append(loose, units...)
+	if !slices.ContainsFunc(units, func(unit []byte) bool { return t.syntax.is(unit, t.syntax.slice) }) {
+		if slices.ContainsFunc(units, func(unit []byte) bool { return !t.syntax.between(unit) }) {
+			return append(out, picture)
+		}
 		t.loose, t.missing = units, missing
 		return out
 	}
-	t.loose = nil
-	picture.whole = slices.ContainsFunc(units, t.whole)
-	picture.data = t.join(units, picture.whole)
+	if picture.whole = slices.ContainsFunc(units, t.syntax.begins); picture.whole {
+		units = append(slices.Clone(t.parameters), units...)
+	}
+	picture.data = join(units)
 	return append(out, picture)
+}
+
+// learn keeps the parameters that came, instead of those before of the same kinds.
+func (t *track) learn(units [][]byte) {
+	came := map[byte]bool{}
+	var fresh [][]byte
+	for _, unit := range units {
+		if t.syntax.is(unit, t.syntax.parameters) {
+			came[t.syntax.kind(unit)] = true
+			fresh = append(fresh, unit)
+		}
+	}
+	for _, unit := range t.parameters {
+		if !came[t.syntax.kind(unit)] {
+			fresh = append(fresh, unit)
+		}
+	}
+	// Each kind needs the one before it.
+	slices.SortStableFunc(fresh, func(a, b []byte) int { return cmp.Compare(t.syntax.kind(a), t.syntax.kind(b)) })
+	t.parameters = fresh
 }
 
 var errDamaged = errors.New("packets were lost")
@@ -152,8 +207,7 @@ func findTrack(session *description.Session) (*description.Media, *track, error)
 }
 
 func jpegTrack(f *format.MJPEG) (*track, error) {
-	all := func([]byte) bool { return true }
-	return &track{codec: video.JPEG, format: f, whole: all, slice: all, unpacker: func() (unpack, error) {
+	return &track{codec: video.JPEG, format: f, unpacker: func() (unpack, error) {
 		decoder, err := f.CreateDecoder()
 		if err != nil {
 			return nil, err
@@ -165,33 +219,40 @@ func jpegTrack(f *format.MJPEG) (*track, error) {
 	}}, nil
 }
 
+var syntax264 = syntax{
+	kind: func(unit []byte) byte { return unit[0] & 31 }, head: 1,
+	slice: [2]byte{1, 5}, whole: [2]byte{5, 5}, parameters: [2]byte{7, 8},
+	// A comment, a delimiter, the end of a sequence and of a stream, and filling.
+	others: map[byte]int{6: 0, 9: 2, 10: 1, 11: 1, 12: 0},
+}
+
+var syntax265 = syntax{
+	kind: func(unit []byte) byte { return unit[0] >> 1 & 63 }, head: 2,
+	slice: [2]byte{0, 31}, whole: [2]byte{16, 21}, parameters: [2]byte{32, 34},
+	// A delimiter, the end of a sequence and of a stream, filling and comments.
+	others: map[byte]int{35 << 1: 3, 36 << 1: 2, 37 << 1: 2, 38 << 1: 0, 39 << 1: 0, 40 << 1: 0},
+}
+
 func h264Track(f *format.H264) (*track, error) {
-	t := &track{codec: video.H264, format: f, parameters: present(f.SPS, f.PPS), unpacker: func() (unpack, error) {
+	t := &track{codec: video.H264, format: f, syntax: syntax264, parameters: present(f.SPS, f.PPS), unpacker: func() (unpack, error) {
 		decoder, err := f.CreateDecoder()
 		if err != nil {
 			return nil, err
 		}
 		return units(decoder.Decode2), nil
 	}}
-	t.whole = func(unit []byte) bool { return unit[0]&31 == 5 && first(unit, 1) }
-	t.slice = func(unit []byte) bool { return 1 <= unit[0]&31 && unit[0]&31 <= 5 }
 	_, err := t.unpacker()
 	return t, err
 }
 
 func h265Track(f *format.H265) (*track, error) {
-	t := &track{codec: video.H265, format: f, parameters: present(f.VPS, f.SPS, f.PPS), unpacker: func() (unpack, error) {
+	t := &track{codec: video.H265, format: f, syntax: syntax265, parameters: present(f.VPS, f.SPS, f.PPS), unpacker: func() (unpack, error) {
 		decoder, err := f.CreateDecoder()
 		if err != nil {
 			return nil, err
 		}
 		return units(decoder.Decode2), nil
 	}}
-	t.whole = func(unit []byte) bool {
-		kind := unit[0] >> 1 & 63
-		return 16 <= kind && kind <= 21 && first(unit, 2)
-	}
-	t.slice = func(unit []byte) bool { return unit[0]>>1&63 < 32 }
 	_, err := t.unpacker()
 	return t, err
 }
@@ -204,10 +265,6 @@ func units(decode func(*rtp.Packet) ([][]byte, uint32, error)) unpack {
 	}
 }
 
-// first reports whether a slice, after a head of so many bytes, is the first of its picture.
-// Both codecs say it in the same bit.
-func first(unit []byte, head int) bool { return len(unit) > head && unit[head]&0x80 != 0 }
-
 func present(units ...[]byte) [][]byte {
 	var out [][]byte
 	for _, unit := range units {
@@ -218,21 +275,25 @@ func present(units ...[]byte) [][]byte {
 	return out
 }
 
-// join puts the units together as FFmpeg reads them.
-func (t *track) join(units [][]byte, whole bool) []byte {
-	if t.codec == video.JPEG {
-		return units[0]
-	}
-	if whole {
-		units = append(append([][]byte{}, t.parameters...), units...)
-	}
-	size := 0
+// mark is what FFmpeg reads before each unit.
+var mark = []byte{0, 0, 0, 1}
+
+// size is that of the units joined.
+func size(units [][]byte) (bytes int) {
 	for _, unit := range units {
-		size += 4 + len(unit)
+		bytes += len(mark) + len(unit)
 	}
-	out := make([]byte, 0, size)
+	return bytes
+}
+
+// join puts the units together as FFmpeg reads them, or gives nil if they are too large.
+func join(units [][]byte) []byte {
+	if size(units) > largest {
+		return nil
+	}
+	out := make([]byte, 0, size(units))
 	for _, unit := range units {
-		out = append(append(out, 0, 0, 0, 1), unit...)
+		out = append(append(out, mark...), unit...)
 	}
 	return out
 }

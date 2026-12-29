@@ -83,7 +83,7 @@ func (d *Decoder) Decode(data []byte, captured time.Time) (*image.RGBA, time.Tim
 	}
 	defer avutil.FrameUnref(d.frame)
 	captured = d.held[number]
-	maps.DeleteFunc(d.held, func(held int64, _ time.Time) bool { return held == number || held < d.count-reordered })
+	delete(d.held, number)
 	m, err := d.picture()
 	return m, captured, err
 }
@@ -94,9 +94,12 @@ func (d *Decoder) decode(data []byte, captured time.Time) (number int64, err err
 	sent := d.count
 	d.count++
 	if err := d.feed.send(d.codec, data, sent); err != nil {
+		// Those that had not come out never will.
 		avcodec.FlushBuffers(d.codec)
+		clear(d.held)
 		return -1, err
 	}
+	maps.DeleteFunc(d.held, func(held int64, _ time.Time) bool { return held <= sent-reordered })
 	d.held[sent] = captured
 	for number = -1; ; {
 		if err := avcodec.ReceiveFrame(d.codec, d.spare); err != nil {

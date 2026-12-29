@@ -181,6 +181,24 @@ func TestPicturesOutOfOrderKeepTheirTimes(t *testing.T) {
 	}
 }
 
+func TestADecoderForgetsWhatNeverComesOut(t *testing.T) {
+	pictures(t, JPEG)
+	d, err := NewDecoder(H264)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	sent := split(t, "reordered.h264", H264)
+	for range 100 {
+		for _, data := range [][]byte{sent[0], sent[1][:len(sent[1])/2]} {
+			_, _, _ = d.Decode(data, time.Now())
+		}
+	}
+	if n := len(d.held); n > reordered {
+		t.Errorf("it remembers %d pictures, want %d at most", n, reordered)
+	}
+}
+
 func TestADecoderFollowsAChangeOfSize(t *testing.T) {
 	sent := pictures(t, JPEG)[0]
 	d, err := NewDecoder(JPEG)

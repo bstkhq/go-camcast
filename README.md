@@ -115,6 +115,8 @@ each viewer at 1080p30.
   JPEG, may open as raw video. It is refused then, and the error says so. DirectShow picks the
   first mode that fits, and [go-ffmpeg-ffi](https://github.com/bstkhq/go-ffmpeg-ffi) cannot ask
   it for JPEG yet.
+- A camera that leaves the last part of a picture unsent, and says that it ends there, makes
+  the client show it as FFmpeg mends it. What the network loses is noticed.
 - A camera that sends its pictures out of order (B-frames, as some IP cameras do) makes the
   client wait for one or two more before it has each. This library's server never does.
 - The video is not encrypted. Use a private network.

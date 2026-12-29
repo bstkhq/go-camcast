@@ -64,6 +64,7 @@ func (q *queue) push(p compressed) (skipped int) {
 	}
 	if len(q.waiting) >= q.room {
 		skipped = len(q.waiting)
+		clear(q.waiting) // The room goes on, and must not keep them.
 		q.waiting = q.waiting[:0]
 		if !p.whole {
 			q.lost = true

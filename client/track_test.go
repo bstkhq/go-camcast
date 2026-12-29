@@ -173,6 +173,82 @@ func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
 	}
 }
 
+func TestAPartOfAPictureThatLooksLikeNoneIsBroken(t *testing.T) {
+	for name, c := range map[string]struct {
+		track         *track
+		good, damaged []byte
+	}{
+		"h264 delimiter": {track264(t), slices264[0][0], []byte{0x49, 0x88, 1}},
+		"h264 comment":   {track264(t), slices264[0][0], []byte{0x46, 0x88, 1}},
+		"h265 delimiter": {track265(t), slices265[0][0], []byte{0x46, 1, 0x88, 1}},
+	} {
+		c.track.add(packet(0, true, c.good))
+		if got := c.track.add(packet(1, true, c.damaged)); len(got) != 1 || got[0].data != nil {
+			t.Errorf("%s: %+v, want a broken picture", name, got)
+		}
+	}
+	// What may come between two pictures is no harm.
+	for name, c := range map[string]struct {
+		track *track
+		units [][]byte
+	}{
+		"h264": {track264(t), [][]byte{{9, 0x10}, {6, 1}, {0x67, 1}, {0x68, 1}, {12, 0xff}, {10}, {11}}},
+		"h265": {track265(t), [][]byte{{70, 1, 0x10}, {78, 1, 1}, {64, 1, 1}, {66, 1, 1}, {68, 1, 1}, {76, 1, 0xff}, {72, 1}, {74, 1}}},
+	} {
+		for _, unit := range c.units {
+			if got := c.track.add(packet(0, true, unit)); len(got) > 0 {
+				t.Errorf("%s: %v is taken for a picture", name, unit)
+			}
+		}
+	}
+}
+
+func TestTheNewestParametersGoWithEachWholePicture(t *testing.T) {
+	track, err := h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1, SPS: []byte{0x67, 1}, PPS: []byte{0x68, 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct {
+		came []byte
+		want [][]byte // Before the picture, but for what came with it.
+	}{
+		{nil, [][]byte{{0x67, 1}, {0x68, 1}}},
+		{[]byte{0x67, 2}, [][]byte{{0x67, 2}, {0x68, 1}}},
+		{[]byte{0x68, 2}, [][]byte{{0x67, 2}, {0x68, 2}}},
+		{nil, [][]byte{{0x67, 2}, {0x68, 2}}},
+	} {
+		if c.came != nil {
+			c.want = append(c.want, c.came)
+			if got := track.add(packet(2*i, true, c.came)); len(got) > 0 {
+				t.Fatalf("%+v of no picture", got)
+			}
+		}
+		got := track.add(packet(2*i+1, true, slices264[0][0]))
+		if want := join(append(c.want, slices264[0][0])); len(got) != 1 || !bytes.Equal(got[0].data, want) {
+			t.Errorf("picture %d: %v, want %v", i, got, want)
+		}
+	}
+}
+
+func TestWhatComesBetweenPicturesHasAnEndToo(t *testing.T) {
+	track, comment := track264(t), make([]byte, 1<<20)
+	comment[0] = 6
+	broken := 0
+	for i := range 40 {
+		for _, p := range append(track.add(packet(2*i, true, comment)), track.add(packet(2*i+1, true, []byte{6, 1}))...) {
+			if p.data == nil {
+				broken++
+			}
+		}
+	}
+	if broken != 2 {
+		t.Errorf("%d broken pictures in 40 MB of comments, want one each 16", broken)
+	}
+	if got := track.add(packet(100, true, slices264[0][0])); len(got) != 1 || len(got[0].data) > largest {
+		t.Errorf("%d pictures, want one of up to %d bytes", len(got), largest)
+	}
+}
+
 func TestAnEndlessPictureIsBroken(t *testing.T) {
 	track := track264(t)
 	var pieces []weak.Pointer[byte]
