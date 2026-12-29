@@ -91,6 +91,34 @@ func TestASlowComputerSkipsPicturesAndAddsNoDelay(t *testing.T) {
 	}
 }
 
+func TestAComputerThatIsSlowOnlyAtTimesAddsNoDelayEither(t *testing.T) {
+	// Each needs more time than there is, though most of its pictures do not.
+	for _, c := range []struct {
+		every       int
+		long, usual time.Duration
+	}{{3, 65, 25}, {5, 100, 20}, {10, 220, 15}} {
+		out := simulate(600, func(i int) time.Duration {
+			if i%c.every == 0 {
+				return c.long * time.Millisecond
+			}
+			return c.usual * time.Millisecond
+		})
+		late := 0
+		for _, o := range out[2*remembered : len(out)-1] {
+			took := c.usual
+			if o.number%c.every == 0 {
+				took = c.long
+			}
+			if o.delay-took*time.Millisecond > cameraEvery {
+				late++
+			}
+		}
+		if late > 0 {
+			t.Errorf("%v every %d and %v: %d of %d waited over a picture's time", c.long, c.every, c.usual, late, len(out))
+		}
+	}
+}
+
 func TestAComputerThatIsJustInTimeDoesNotStayBehind(t *testing.T) {
 	// It has time for each picture, but almost none left to catch up with.
 	const usual = 32 * time.Millisecond

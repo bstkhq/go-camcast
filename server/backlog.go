@@ -1,7 +1,6 @@
 package server
 
 import (
-	"slices"
 	"time"
 )
 
@@ -9,14 +8,14 @@ const (
 	// waiting is how many pictures may wait for the one that is being sent. A computer that
 	// stops for a moment sends them all when it goes on.
 	waiting = 6
-	// remembered is how many pictures tell whether a computer is slow. A stop shorter than
-	// half of them does not.
-	remembered = 21
+	// remembered is how many pictures tell whether a computer is slow, a second of most
+	// cameras. A short stop is little among so many.
+	remembered = 30
 )
 
 // backlog chooses what a channel sends of the pictures that wait. After a stop it sends them
-// all, faster than they come, until none waits. A computer that takes longer for a picture
-// than the camera would never catch up, so it always sends the newest one.
+// all, faster than they come, until none waits. A computer that takes longer than the camera,
+// one picture with another, would never catch up, so it always sends the newest one.
 type backlog struct {
 	every time.Duration // Between two pictures of the channel.
 	took  []time.Duration
@@ -29,12 +28,17 @@ func (b *backlog) sent(took time.Duration) {
 	}
 }
 
+// slow reports whether the last pictures left too little time to catch up. Their mean counts
+// also the few that take long among many that do not.
 func (b *backlog) slow() bool {
 	if len(b.took) < remembered {
 		return false
 	}
-	usual := slices.Sorted(slices.Values(b.took))[remembered/2]
-	return usual > b.every*9/10
+	var all time.Duration
+	for _, took := range b.took {
+		all += took
+	}
+	return all/remembered > b.every*9/10
 }
 
 // next returns the picture to send after f was taken from frames.
