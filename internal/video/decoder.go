@@ -3,7 +3,9 @@ package video
 import (
 	"fmt"
 	"image"
+	"maps"
 	"runtime"
+	"time"
 	"unsafe"
 
 	"github.com/bstkhq/go-ffmpeg-ffi/avcodec"
@@ -15,16 +17,22 @@ import (
 type Decoder struct {
 	codec  avcodec.Context
 	feed   *feed
-	frame  avutil.Frame
+	frame  avutil.Frame // The picture that came out.
+	spare  avutil.Frame // For the next one.
 	scaler scaler
+	count  int64
+	held   map[int64]time.Time // When the good pictures that have not come out were captured.
 }
+
+// reordered is more pictures than a decoder may hold to put them in order.
+const reordered = 32
 
 // NewDecoder opens a decoder. It fails where FFmpeg's libraries are missing.
 func NewDecoder(codec Codec) (*Decoder, error) {
 	if err := Load(); err != nil {
 		return nil, err
 	}
-	d := &Decoder{}
+	d := &Decoder{held: map[int64]time.Time{}}
 	if err := d.open(codec); err != nil {
 		d.Close()
 		return nil, err
@@ -37,17 +45,17 @@ func (d *Decoder) open(codec Codec) error {
 	if found == nil {
 		return fmt.Errorf("FFmpeg has no %s decoder", codec)
 	}
-	// Slices keep no picture back, as threads by picture would.
-	options := map[string]string{"threads": "4", "thread_type": "slice", "flags": "low_delay"}
-	if codec == JPEG {
-		// By default FFmpeg gives a picture cut in its middle as good.
-		options = map[string]string{"err_detect": "explode"}
+	// By default FFmpeg gives a picture cut in its middle as good.
+	options := map[string]string{"err_detect": "explode"}
+	if codec != JPEG {
+		// Slices keep no picture back, as threads by picture would.
+		options["threads"], options["thread_type"], options["flags"] = "4", "slice", "low_delay"
 	}
 	var err error
 	if d.codec, err = open(found, options); err != nil {
 		return err
 	}
-	if d.frame = avutil.FrameAlloc(); d.frame == nil {
+	if d.frame, d.spare = avutil.FrameAlloc(), avutil.FrameAlloc(); d.frame == nil || d.spare == nil {
 		return errMemory
 	}
 	d.feed, err = newFeed()
@@ -58,35 +66,55 @@ func (d *Decoder) open(codec Codec) error {
 func (d *Decoder) Close() {
 	d.scaler.close()
 	avutil.FrameFree(&d.frame)
+	avutil.FrameFree(&d.spare)
 	if d.feed != nil {
 		d.feed.close()
 	}
 	avcodec.FreeContext(&d.codec)
 }
 
-// Decode gives the picture, or none while the decoder waits for more.
-func (d *Decoder) Decode(data []byte) (*image.RGBA, error) {
-	ok, err := d.decode(data)
-	if !ok {
-		return nil, err
+// Decode takes a picture, with the time it was captured, and gives the one that is ready with
+// its own. It is that one at once, unless the stream has pictures out of order: with B-frames
+// it is an older one, or none at first.
+func (d *Decoder) Decode(data []byte, captured time.Time) (*image.RGBA, time.Time, error) {
+	number, err := d.decode(data, captured)
+	if number < 0 {
+		return nil, time.Time{}, err
 	}
 	defer avutil.FrameUnref(d.frame)
-	return d.picture()
+	captured = d.held[number]
+	maps.DeleteFunc(d.held, func(held int64, _ time.Time) bool { return held == number || held < d.count-reordered })
+	m, err := d.picture()
+	return m, captured, err
 }
 
-// decode leaves the picture in the decoder's frame.
-func (d *Decoder) decode(data []byte) (bool, error) {
-	if err := d.feed.send(d.codec, data); err != nil {
+// decode leaves the newest picture that is ready in the decoder's frame, and returns its
+// number, or a negative one if there is none.
+func (d *Decoder) decode(data []byte, captured time.Time) (number int64, err error) {
+	sent := d.count
+	d.count++
+	if err := d.feed.send(d.codec, data, sent); err != nil {
 		avcodec.FlushBuffers(d.codec)
-		return false, err
+		return -1, err
 	}
-	if err := avcodec.ReceiveFrame(d.codec, d.frame); err != nil {
-		if avutil.IsAgain(err) {
-			return false, nil
+	d.held[sent] = captured
+	for number = -1; ; {
+		if err := avcodec.ReceiveFrame(d.codec, d.spare); err != nil {
+			if avutil.IsAgain(err) {
+				return number, nil
+			}
+			return -1, err
 		}
-		return false, err
+		// A broken picture of H.265 comes out with the next one, though it was refused.
+		if ready := avutil.GetFramePTS(d.spare); d.holds(ready) {
+			number, d.frame, d.spare = ready, d.spare, d.frame
+		}
 	}
-	return true, nil
+}
+
+func (d *Decoder) holds(number int64) bool {
+	_, ok := d.held[number]
+	return ok
 }
 
 // vector is the room a picture has after its last row, as FFmpeg writes whole vectors.

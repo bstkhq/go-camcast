@@ -68,8 +68,8 @@ func (f *feed) write(data []byte) {
 	f.parts.Write(data)
 }
 
-// send gives the bytes of one picture to a decoder.
-func (f *feed) send(ctx avcodec.Context, data []byte) error {
+// send gives the bytes of one picture to a decoder, and the number that its frame will have.
+func (f *feed) send(ctx avcodec.Context, data []byte, number int64) error {
 	if len(data) == 0 {
 		return errors.New("empty picture")
 	}
@@ -81,5 +81,6 @@ func (f *feed) send(ctx avcodec.Context, data []byte) error {
 	if got := int(avcodec.GetPacketSize(f.packet)); got != len(data) {
 		return fmt.Errorf("FFmpeg read %d bytes of a picture of %d", got, len(data))
 	}
+	avcodec.SetPacketPTS(f.packet, number)
 	return avcodec.SendPacket(ctx, f.packet)
 }

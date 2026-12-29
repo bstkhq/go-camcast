@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 )
@@ -33,7 +34,13 @@ func pictures(t *testing.T, codec Codec) [][]byte {
 	if codec == JPEG {
 		return jpegs(t)
 	}
-	data, err := os.ReadFile("testdata/shades." + string(codec))
+	return split(t, "shades."+string(codec), codec)
+}
+
+// split takes the pictures of a file apart.
+func split(t *testing.T, file string, codec Codec) [][]byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/" + file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +87,7 @@ func TestADecoderGivesEachPictureAtOnce(t *testing.T) {
 			}
 			defer d.Close()
 			for i, data := range sent {
-				m, err := d.Decode(data)
+				m, _, err := d.Decode(data, time.Time{})
 				if err != nil || m == nil {
 					t.Fatalf("picture %d of %d bytes gave none: %v", i, len(data), err)
 				}
@@ -110,14 +117,67 @@ func TestADecoderGoesOnAfterABrokenPicture(t *testing.T) {
 			}
 			defer d.Close()
 			for _, broken := range [][]byte{nil, {0}, []byte("\r\n--part\r\nContent-Length: 9\r\n\r\n"), sent[:len(sent)/3]} {
-				if m, err := d.Decode(broken); m != nil {
+				if m, _, err := d.Decode(broken, time.Time{}); m != nil {
 					t.Errorf("a picture from %d broken bytes, with %v", len(broken), err)
 				}
 			}
-			if m, err := d.Decode(sent); err != nil || m == nil {
+			if m, _, err := d.Decode(sent, time.Time{}); err != nil || m == nil {
 				t.Fatal("no picture after broken ones:", err)
 			}
 		})
+	}
+}
+
+func TestAPictureCutInItsMiddleIsNotGiven(t *testing.T) {
+	for _, codec := range []Codec{JPEG, H264, H265} {
+		sent := pictures(t, codec)
+		for _, part := range []int{4, 3, 2} {
+			d, err := NewDecoder(codec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cut := sent[1][:len(sent[1])-len(sent[1])/part]
+			// The tenth one needs no other, and the next one only that.
+			for i, data := range [][]byte{sent[0], cut, sent[10], sent[11]} {
+				m, captured, err := d.Decode(data, time.Unix(int64(i), 0))
+				if good := i != 1; (m != nil) != good || (err == nil) != good || good && captured.Unix() != int64(i) {
+					t.Errorf("%s without its last 1/%d: picture %d gave one: %v, with the time of %d and %v", codec, part, i, m != nil, captured.Unix(), err)
+				}
+			}
+			d.Close()
+		}
+	}
+}
+
+// The file has a second of the same flat pictures, two of each three out of order:
+//
+//	ffmpeg -f lavfi -i "color=black:s=320x180:r=30,geq=lum='40+40*mod(N,5)':cb=128:cr=128" -frames:v 7 \
+//	  -c:v libx264 -threads 1 -g 30 -bf 2 -x264-params b-adapt=0:b-pyramid=none:scenecut=0 reordered.h264
+func TestPicturesOutOfOrderKeepTheirTimes(t *testing.T) {
+	pictures(t, JPEG) // It skips the test without FFmpeg.
+	d, err := NewDecoder(H264)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	next := 0
+	for i, data := range split(t, "reordered.h264", H264) {
+		shown := []int64{0, 3, 1, 2, 6, 4, 5}[i]
+		m, captured, err := d.Decode(data, time.Unix(shown, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m == nil {
+			continue
+		}
+		want := (int(shade(next)) - 16) * 255 / 219
+		if got := int(m.RGBAAt(width/2, height/2).G); captured.Unix() != int64(next) || got < want-10 || got > want+10 {
+			t.Errorf("picture %d came out with the time of %d and shade %d, want %d", next, captured.Unix(), got, want)
+		}
+		next++
+	}
+	if next < 4 {
+		t.Errorf("%d pictures of 7", next)
 	}
 }
 
@@ -136,7 +196,7 @@ func TestADecoderFollowsAChangeOfSize(t *testing.T) {
 		data []byte
 		size image.Point
 	}{{sent, image.Pt(width, height)}, {small.Bytes(), image.Pt(64, 48)}, {sent, image.Pt(width, height)}} {
-		if m, err := d.Decode(c.data); err != nil || m.Rect.Size() != c.size {
+		if m, _, err := d.Decode(c.data, time.Time{}); err != nil || m.Rect.Size() != c.size {
 			t.Fatalf("%v and %v, want a picture of %v", m, err, c.size)
 		}
 	}
