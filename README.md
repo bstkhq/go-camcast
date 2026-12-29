@@ -10,7 +10,7 @@ It does not record, and has no sound, motion detection or web player. It is no g
 server either: to take in streams, turn them into other protocols or record them, use
 [MediaMTX](https://github.com/bluenviron/mediamtx).
 
-**It is being built.** What is here shares a camera's own JPEGs. The
+**It is being built.** What is here shares a camera's own JPEGs and watches them. The
 [issues](https://github.com/bstkhq/go-camcast/issues) say what comes next.
 
 ## Install
@@ -55,6 +55,25 @@ It is watched at `rtsp://192.168.1.20:8554/room/original`. With no camera at han
 
 The cameras do not depend on RTSP. With its port busy, a viewer stuck or nobody watching,
 your program gets its pictures all the same, and what fails is tried again each second.
+
+## Client
+
+```go
+camera, err := client.Open("rtsp://192.168.1.20:8554/room/original", client.Options{})
+if err != nil {
+	// ...
+}
+defer camera.Close()
+
+if p, ok := camera.Latest(); ok && p.Number != last { // never waits
+	last = p.Number
+	paint(p.Image) // *image.RGBA
+}
+```
+
+It watches this library's server or any RTSP camera, in JPEG, H.264 or H.265, and connects
+again on its own. `Picture.Captured` is when the server's computer had the picture, by its
+clock. `Options.Transport` is TCP unless said. UDP drops a picture for each packet lost.
 
 ## Configuration
 
