@@ -29,8 +29,17 @@ type track struct {
 	parameters known
 
 	open    gathered
-	missing bool     // Packets were lost since the last picture ended.
-	loose   [][]byte // Units that came without a picture and go with the next one.
+	missing bool // Packets were lost since the last picture ended.
+	between between
+}
+
+// between is what came without a picture since the last one, and goes with the next.
+type between struct {
+	units [][]byte
+	// parameters are all those known by then. They are for a whole picture. If the next one
+	// is not, they were a damaged part of another.
+	parameters known
+	news       bool // Some are new.
 }
 
 // unpack takes a packet, and gives the units of a picture with its last one.
@@ -45,10 +54,12 @@ type gathered struct {
 
 // arrived is a picture that ended.
 type arrived struct {
-	data    []byte // As FFmpeg reads it, or nil if it is broken.
-	whole   bool   // It needs no other picture.
-	missing bool   // Something was lost before it.
-	at      uint32 // Its timestamp.
+	data []byte // As FFmpeg reads it, or nil if it is broken.
+	// parameters are what to read it with: the newest, for a whole picture or if they changed.
+	parameters []byte
+	whole      bool   // It needs no other picture.
+	missing    bool   // Something was lost before it.
+	at         uint32 // Its timestamp.
 }
 
 // lost says that packets are missing before the next one.
@@ -67,7 +78,7 @@ func (t *track) add(p *rtp.Packet) []arrived {
 	if len(t.open.packets) > 0 && t.open.packets[0].Timestamp != p.Timestamp {
 		out = t.end(out)
 	}
-	if t.open.size += len(p.Payload); t.open.size+size(t.loose) > largest {
+	if t.open.size += len(p.Payload); t.open.size+size(t.between.units) > largest {
 		t.open.damaged, t.open.packets = true, nil
 	}
 	t.open.packets = append(t.open.packets, p)
@@ -79,8 +90,8 @@ func (t *track) add(p *rtp.Packet) []arrived {
 
 // end adds the open picture to the others. What may come without one waits for the next.
 func (t *track) end(out []arrived) []arrived {
-	open, loose, missing := t.open, t.loose, t.missing
-	t.open, t.loose, t.missing = gathered{}, nil, false
+	open, before, missing := t.open, t.between, t.missing
+	t.open, t.between, t.missing = gathered{}, between{parameters: t.parameters}, false
 	picture := arrived{missing: missing, at: open.packets[0].Timestamp}
 	units, err := t.read(open)
 	if err != nil {
@@ -90,34 +101,43 @@ func (t *track) end(out []arrived) []arrived {
 		picture.whole, picture.data = true, units[0]
 		return append(out, picture)
 	}
-	sliced, sound := t.sort(units)
-	units = append(loose, units...)
-	if !sliced {
-		if !sound {
-			return append(out, picture) // A damaged part of one.
-		}
-		t.loose, t.missing = units, missing
-		return out
+	return t.sort(out, picture, before, units)
+}
+
+// sort finds what the units of a picture are, and fills it with them and those that came
+// before.
+func (t *track) sort(out []arrived, picture arrived, before between, units [][]byte) []arrived {
+	first := slices.IndexFunc(units, func(unit []byte) bool { return t.syntax.is(unit, t.syntax.slice) })
+	if first < 0 {
+		return t.wait(out, picture, before, units)
 	}
-	if picture.whole = slices.ContainsFunc(units, t.syntax.begins); picture.whole {
-		units = append(t.parameters.units(), units...)
+	if !t.syntax.intact(units[first:]) {
+		return append(out, picture)
 	}
-	picture.data = join(units)
+	picture.whole = t.syntax.is(units[first], t.syntax.whole)
+	if !picture.whole && before.news {
+		picture.missing, before = true, between{parameters: t.parameters}
+	}
+	rest, news := before.parameters.learn(t.syntax, units)
+	t.parameters = before.parameters
+	t.between.parameters = t.parameters
+	picture.data = join(append(before.units, rest...))
+	if picture.whole || news {
+		picture.parameters = join(t.parameters.units())
+	}
 	return append(out, picture)
 }
 
-// sort learns the parameters among the units, and reports whether there is a part of a picture
-// and whether all the rest is what it says.
-func (t *track) sort(units [][]byte) (sliced, sound bool) {
-	sound = true
-	for _, unit := range units {
-		if t.syntax.is(unit, t.syntax.slice) {
-			sliced = true
-		} else if !t.parameters.learn(t.syntax, unit) && !t.syntax.other(unit) {
-			sound = false
-		}
+// wait keeps units without a picture for the next one, or gives a broken picture if they are
+// not what may come so.
+func (t *track) wait(out []arrived, picture arrived, before between, units [][]byte) []arrived {
+	rest, news := before.parameters.learn(t.syntax, units)
+	if slices.ContainsFunc(rest, func(unit []byte) bool { return !t.syntax.sound(unit, t.syntax.before) }) {
+		return append(out, picture)
 	}
-	return sliced, sound
+	t.between = between{append(before.units, rest...), before.parameters, before.news || news}
+	t.missing = picture.missing
+	return out
 }
 
 var errDamaged = errors.New("packets were lost")
@@ -193,7 +213,8 @@ func h265Track(f *format.H265) (*track, error) {
 // unitsTrack is a track of pictures in units, with the parameters of the description.
 func unitsTrack(codec video.Codec, f format.Format, s syntax, unpacker func() (unpack, error), parameters ...[]byte) (*track, error) {
 	t := &track{codec: codec, format: f, syntax: s, unpacker: unpacker}
-	t.sort(present(parameters...))
+	t.parameters.learn(s, present(parameters...))
+	t.between.parameters = t.parameters
 	_, err := unpacker()
 	return t, err
 }

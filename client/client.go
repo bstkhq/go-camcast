@@ -3,6 +3,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net/netip"
 	neturl "net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,13 +118,23 @@ func parse(address string) (*base.URL, error) {
 		return nil, err
 	}
 	host, port := (*neturl.URL)(url).Hostname(), (*neturl.URL)(url).Port()
-	if _, err := netip.ParseAddr(host); err != nil && strings.Contains(host, ":") {
+	at := host
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+		at = "[" + host + "]"
+	} else if strings.ContainsAny(host, ":[]") {
 		return nil, fmt.Errorf("host %q, want a name or an IP address", host)
 	}
-	if n, err := strconv.ParseUint(port, 10, 16); port != "" && (err != nil || n == 0) {
-		return nil, fmt.Errorf("port %q, want one from 1 to 65535", port)
+	if url.Host != at && url.Host != at+":"+port {
+		return nil, fmt.Errorf("host %q, want a name or an IP address, and a port", url.Host)
 	}
-	return url, nil
+	return url, checkPort(port)
+}
+
+func checkPort(port string) error {
+	if n, err := strconv.ParseUint(port, 10, 16); port != "" && (err != nil || n == 0) {
+		return fmt.Errorf("port %q, want one from 1 to 65535", port)
+	}
+	return nil
 }
 
 // Close stops watching and waits until it has.
@@ -212,6 +224,7 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	}
 	defer decoder.Close()
 	pictures := newQueue(t.codec)
+	described := join(t.parameters.units())
 	conn.OnPacketsLost = func(lost uint64) {
 		c.count(func(s *Stats) { s.LostPackets += lost })
 		t.lost()
@@ -230,11 +243,11 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	log.Info("watching", "format", t.codec)
 	ended := make(chan error, 1)
 	go func() { ended <- conn.Wait() }()
-	return c.decode(ctx, decoder, pictures, ended)
+	return c.decode(ctx, &reader{decoder, described}, pictures, ended)
 }
 
 // decode makes pictures ready until the connection ends or nothing comes.
-func (c *Client) decode(ctx context.Context, decoder *video.Decoder, pictures *queue, ended <-chan error) error {
+func (c *Client) decode(ctx context.Context, decoder *reader, pictures *queue, ended <-chan error) error {
 	quiet := time.NewTimer(silence)
 	defer quiet.Stop()
 	for {
@@ -254,9 +267,9 @@ func (c *Client) decode(ctx context.Context, decoder *video.Decoder, pictures *q
 }
 
 // paint makes ready what waits.
-func (c *Client) paint(decoder *video.Decoder, pictures *queue) {
+func (c *Client) paint(decoder *reader, pictures *queue) {
 	for next, ok := pictures.pop(); ok; next, ok = pictures.pop() {
-		picture, captured, err := decoder.Decode(next.data, next.captured)
+		picture, captured, err := decoder.read(next)
 		if err != nil {
 			c.skip(1 + pictures.spoiled())
 		}
@@ -264,6 +277,28 @@ func (c *Client) paint(decoder *video.Decoder, pictures *queue) {
 			c.show(picture, captured)
 		}
 	}
+}
+
+// reader decodes a channel's pictures, and remembers the last parameters that worked, or those
+// of the description until some have.
+type reader struct {
+	*video.Decoder
+	good []byte
+}
+
+// read decodes a picture. A whole one that cannot be read with the newest parameters is read
+// with the last ones that could, as those may have come damaged.
+func (r *reader) read(p compressed) (*image.RGBA, time.Time, error) {
+	picture, captured, err := r.Decode(slices.Concat(p.parameters, p.data), p.captured)
+	if !p.whole {
+		return picture, captured, err
+	}
+	if err == nil {
+		r.good = p.parameters
+	} else if !bytes.Equal(p.parameters, r.good) {
+		return r.Decode(slices.Concat(r.good, p.data), p.captured)
+	}
+	return picture, captured, err
 }
 
 func (c *Client) show(painted *image.RGBA, captured time.Time) {

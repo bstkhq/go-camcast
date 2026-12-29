@@ -188,7 +188,7 @@ func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
 		}
 	}
 	got := track.add(packet(3, true, slices264[0][0]))
-	if len(got) != 1 || !got[0].whole || !bytes.Contains(got[0].data, sequence1) || !bytes.Contains(got[0].data, comment) {
+	if len(got) != 1 || !got[0].whole || !bytes.Contains(got[0].parameters, sequence1) || !bytes.Contains(got[0].data, comment) {
 		t.Errorf("%+v, want a whole picture with what came before it", got)
 	}
 }
@@ -228,6 +228,39 @@ func TestADamagedPartOfAPictureIsNotTakenForAnother(t *testing.T) {
 	}
 }
 
+func TestAPartOfAPictureDamagedInItsMiddleBreaksIt(t *testing.T) {
+	for name, c := range map[string]struct {
+		track  *track
+		slices [][]byte
+		heads  []byte // What the first byte of a part may turn into.
+		after  [][]byte
+	}{
+		"h264": {track264(t), slices264[1], []byte{0x06, 0x47, 0x48, 0x49, 0x0a, 0x0c, 0x4e, 0x58}, [][]byte{{12, 0xff, 0x80}, {10}}},
+		"h265": {track265(t), slices265[1], []byte{64, 66, 68, 70, 72, 76, 78, 80, 96}, [][]byte{{80, 1, 5, 1, 7, 0x80}, {72, 1}}},
+	} {
+		add := func(i int, units ...[]byte) []arrived {
+			var got []arrived
+			for j, unit := range units {
+				got = append(got, c.track.add(packet(i, j == len(units)-1, unit))...)
+			}
+			return got
+		}
+		one, two, three := c.slices[0], c.slices[1], c.slices[2]
+		for i, head := range c.heads {
+			damaged := append([]byte{head}, two[1:]...)
+			if got := add(i, one, damaged, three); len(got) != 1 || got[0].data != nil {
+				t.Errorf("%s: a picture with %x in its middle is not broken", name, damaged)
+			}
+		}
+		if got := add(100, two, three); len(got) != 1 || got[0].data != nil {
+			t.Errorf("%s: a picture without its first part is not broken", name)
+		}
+		if got := add(101, append([][]byte{one, c.after[0], two, three}, c.after...)...); len(got) != 1 || got[0].data == nil {
+			t.Errorf("%s: a picture with what may come after a part is broken", name)
+		}
+	}
+}
+
 func TestTheNewestParametersGoWithEachWholePicture(t *testing.T) {
 	track, err := h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1, SPS: sequence1, PPS: picture1})
 	if err != nil {
@@ -250,9 +283,22 @@ func TestTheNewestParametersGoWithEachWholePicture(t *testing.T) {
 		for j, unit := range units {
 			got = append(got, track.add(packet(i, j == len(units)-1, unit))...)
 		}
-		if want := join(append(c.want, units...)); len(got) != 1 || !bytes.Equal(got[0].data, want) {
-			t.Errorf("picture %d: %+v, want %x", i, got, want)
+		if want := join(c.want); len(got) != 1 || !got[0].whole || !bytes.Equal(got[0].parameters, want) {
+			t.Errorf("picture %d: %+v, want one with %x", i, got, want)
 		}
+	}
+}
+
+func TestNewParametersAreForAWholePicture(t *testing.T) {
+	track, q := track264(t), newQueue("h264")
+	var got []uint32
+	// They come twice, on their own. What needs others is not seen after the first time, as
+	// they may have been a damaged part of a picture.
+	for i, unit := range [][]byte{sequence1, picture1, slices264[0][0], picture1, slices264[1][0], picture2, slices264[1][0], slices264[0][0]} {
+		got = append(got, see(track.add(packet(i, true, unit)), q)...)
+	}
+	if fmt.Sprint(got) != "[2 4 7]" {
+		t.Errorf("sees %v, want [2 4 7]", got)
 	}
 }
 

@@ -172,6 +172,8 @@ func TestOpenRefusesWhatIsNoChannel(t *testing.T) {
 		"rtsp://here:0/room/live":     {},
 		"rtsp://127.0.0.1:8554:8555/": {},
 		"rtsp://127.0.0.1:abc:8555/":  {},
+		"rtsp://::1:8555/live":        {},
+		"rtsp://127.0.0.1]:8555/live": {},
 		"rtsp://here/room/live":       {Transport: 7},
 	} {
 		if c, err := client.Open(address, options); err == nil {
@@ -360,8 +362,13 @@ func TestABrokenPictureIsSkippedWithThoseThatNeedIt(t *testing.T) {
 		codec  string
 		damage func(payload []byte) []byte
 	}{
-		"h264 cut":        {"h264", func(p []byte) []byte { return p[:len(p)*3/4] }},
-		"h265 cut":        {"h265", func(p []byte) []byte { return p[:len(p)*3/4] }},
+		"h264 cut": {"h264", func(p []byte) []byte { return p[:len(p)*3/4] }},
+		"h265 cut": {"h265", func(p []byte) []byte { return p[:len(p)*3/4] }},
+		// Parameters that say which they are and little more.
+		"h264 parameters": {"h264", func([]byte) []byte { return []byte{0x68, 0xef} }},
+		"h265 parameters": {"h265", func([]byte) []byte {
+			return []byte{0x42, 1, 3, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0x40, 0}
+		}},
 		"h264 unreadable": {"h264", func([]byte) []byte { return []byte{0x18, 0, 9, 1} }},
 		"h265 unreadable": {"h265", func([]byte) []byte { return []byte{0x60, 1, 0, 9, 1} }},
 	} {
@@ -385,8 +392,8 @@ func TestABrokenPictureIsSkippedWithThoseThatNeedIt(t *testing.T) {
 				}
 				return last >= 50
 			})
-			if stats := watcher.Stats(); stats.LostPackets > 0 || stats.Skipped < 40 || stats.Skipped > stats.Pictures+15 {
-				t.Errorf("%+v, want five of each ten skipped and nothing lost", stats)
+			if stats := watcher.Stats(); stats.LostPackets > 0 || stats.Skipped < 30 || stats.Skipped > stats.Pictures+15 {
+				t.Errorf("%+v, want four or five of each ten skipped and nothing lost", stats)
 			}
 		})
 	}

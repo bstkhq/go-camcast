@@ -19,9 +19,12 @@ type syntax struct {
 	slice, whole [2]byte
 	// parameters read each kind of them.
 	parameters map[byte]func(unit []byte) (parameters, bool)
-	// others check the rest of what may come between two pictures, by its first byte.
-	others map[byte]func(body []byte) bool
+	// before and after check the rest of what may come before a picture and after its first
+	// part, by its first byte.
+	before, after checks
 }
+
+type checks map[byte]func(body []byte) bool
 
 // parameters are what the decoder needs to read a picture. Those of a picture name those of
 // the sequence they are for.
@@ -36,16 +39,27 @@ func (s syntax) is(unit []byte, kinds [2]byte) bool {
 	return kinds[0] <= s.kind(unit) && s.kind(unit) <= kinds[1]
 }
 
-// begins reports whether a unit begins a picture that needs no other. Both codecs say in the
-// same bit, after the head, whether a slice is the first one of its picture.
+// begins reports whether a slice is the first one of its picture. Both codecs say it in the
+// same bit, after the head.
 func (s syntax) begins(unit []byte) bool {
-	return s.is(unit, s.whole) && len(unit) > s.head && unit[s.head]&0x80 != 0
+	return len(unit) > s.head && unit[s.head]&0x80 != 0
 }
 
-// other reports whether a unit is what it says and may come without a picture.
-func (s syntax) other(unit []byte) bool {
-	check, ok := s.others[unit[0]]
+// sound reports whether a unit is one of some, and what it says it is.
+func (s syntax) sound(unit []byte, some checks) bool {
+	check, ok := some[unit[0]]
 	return ok && len(unit) >= s.head && check(bytes.TrimRight(unit[s.head:], "\x00"))
+}
+
+// intact reports whether nothing in a picture looks damaged, given its units from the first
+// slice on.
+func (s syntax) intact(units [][]byte) bool {
+	for _, unit := range units[1:] {
+		if !s.is(unit, s.slice) && !s.sound(unit, s.after) {
+			return false
+		}
+	}
+	return s.begins(units[0])
 }
 
 // longest is more bytes than parameters have.
@@ -54,25 +68,33 @@ const longest = 4096
 // known are the newest parameters that came, each kind before those that need it.
 type known []parameters
 
-// learn takes a unit of parameters, and reports whether they can be used. It keeps the ones
-// before otherwise.
-func (k *known) learn(s syntax, unit []byte) bool {
+// learn takes the parameters among some units that can be used. It returns the other units,
+// and whether any of those was new.
+func (k *known) learn(s syntax, units [][]byte) (rest [][]byte, news bool) {
+	*k = slices.Clone(*k) // Others may have it.
+	for _, unit := range units {
+		if p, ok := k.read(s, unit); !ok {
+			rest = append(rest, unit)
+		} else if at := k.find(p.kind, p.id); at < 0 {
+			*k, news = append(*k, p), true
+		} else {
+			news = news || !bytes.Equal((*k)[at].unit, unit)
+			(*k)[at] = p
+		}
+	}
+	slices.SortStableFunc(*k, func(a, b parameters) int { return cmp.Compare(a.kind, b.kind) })
+	return rest, news
+}
+
+// read reads parameters, which can be used if those that they need are known.
+func (k *known) read(s syntax, unit []byte) (parameters, bool) {
 	read, ok := s.parameters[s.kind(unit)]
 	if !ok || len(unit) > longest {
-		return false
+		return parameters{}, false
 	}
 	p, ok := read(unit)
-	if !ok || p.needs != 0 && k.find(p.needs, p.of) < 0 {
-		return false
-	}
 	p.kind, p.unit = s.kind(unit), unit
-	if at := k.find(p.kind, p.id); at >= 0 {
-		(*k)[at] = p
-		return true
-	}
-	*k = append(*k, p)
-	slices.SortStableFunc(*k, func(a, b parameters) int { return cmp.Compare(a.kind, b.kind) })
-	return true
+	return p, ok && (p.needs == 0 || k.find(p.needs, p.of) >= 0)
 }
 
 func (k *known) find(kind byte, id uint32) int {
@@ -91,16 +113,16 @@ var syntax264 = syntax{
 	kind: func(unit []byte) byte { return unit[0] & 31 }, head: 1,
 	slice: [2]byte{1, 5}, whole: [2]byte{5, 5},
 	parameters: map[byte]func([]byte) (parameters, bool){7: sequence264, 8: picture264},
-	others:     map[byte]func([]byte) bool{6: comments, 9: delimiter, 10: nothing, 11: nothing, 12: filling},
+	before:     checks{6: comments, 9: delimiter, 10: nothing, 11: nothing, 12: filling},
+	after:      checks{6: comments, 10: nothing, 11: nothing, 12: filling},
 }
 
 var syntax265 = syntax{
 	kind: func(unit []byte) byte { return unit[0] >> 1 & 63 }, head: 2,
 	slice: [2]byte{0, 31}, whole: [2]byte{16, 21},
 	parameters: map[byte]func([]byte) (parameters, bool){32: video265, 33: sequence265, 34: picture265},
-	others: map[byte]func([]byte) bool{
-		35 << 1: delimiter, 36 << 1: nothing, 37 << 1: nothing, 38 << 1: filling, 39 << 1: comments, 40 << 1: comments,
-	},
+	before:     checks{35 << 1: delimiter, 36 << 1: nothing, 37 << 1: nothing, 38 << 1: filling, 39 << 1: comments, 40 << 1: comments},
+	after:      checks{36 << 1: nothing, 37 << 1: nothing, 38 << 1: filling, 39 << 1: comments, 40 << 1: comments},
 }
 
 func sequence264(unit []byte) (parameters, bool) {
