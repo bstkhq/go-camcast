@@ -50,6 +50,18 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(ctx, *last)
 	defer cancel()
+	return measure(ctx, c, out)
+}
+
+// channel is what camwatch needs of a client.
+type channel interface {
+	Latest() (client.Picture, bool)
+	Stats() client.Stats
+	Close()
+}
+
+// measure watches a channel until ctx ends, and prints what it saw.
+func measure(ctx context.Context, c channel, out io.Writer) error {
 	seen, err := watch(ctx, c, out)
 	if err != nil {
 		return err
@@ -64,7 +76,7 @@ const unread = 60
 // watch looks for a new picture each millisecond, as a program that paints would, and
 // prints a line each second. Whoever reads the lines may stop for a while: that says nothing
 // of the channel, so they are written apart. It closes the client when the time ends.
-func watch(ctx context.Context, c *client.Client, out io.Writer) (*summary, error) {
+func watch(ctx context.Context, c channel, out io.Writer) (*summary, error) {
 	look, second := time.NewTicker(time.Millisecond), time.NewTicker(time.Second)
 	defer look.Stop()
 	defer second.Stop()

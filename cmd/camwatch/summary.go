@@ -14,7 +14,8 @@ type summary struct {
 	gap     time.Duration // The longest between two pictures.
 	delays  []time.Duration
 	told    int   // How many delays the seconds before had.
-	seconds []int // The pictures of each one.
+	begun   bool  // Pictures came in a second before this one.
+	seconds []int // The pictures of each one since then.
 	now     int   // Those of this one.
 	stats   client.Stats
 }
@@ -37,17 +38,18 @@ func (s *summary) add(p client.Picture) {
 // second ends one, and says how it was.
 func (s *summary) second() string {
 	line := fmt.Sprintf("%d pictures%s", s.now, spread(s.delays[s.told:]))
-	s.seconds = append(s.seconds, s.now)
-	s.now, s.told = 0, len(s.delays)
+	if s.begun {
+		s.seconds = append(s.seconds, s.now)
+	}
+	s.begun, s.now, s.told = s.last.Number > 0, 0, len(s.delays)
 	return line
 }
 
 // total says how it all was.
 func (s *summary) total() string {
 	text := fmt.Sprintf("longest gap %v%s\n", s.gap.Round(time.Millisecond), spread(s.delays))
-	// While it connects, the first seconds have fewer.
-	if len(s.seconds) > 2 {
-		text += fmt.Sprintf("worst second %d pictures\n", slices.Min(s.seconds[2:]))
+	if len(s.seconds) > 0 {
+		text += fmt.Sprintf("worst second %d pictures\n", slices.Min(s.seconds))
 	}
 	return text
 }
