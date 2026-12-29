@@ -14,7 +14,7 @@ func TestPaceIsEvenAndKeepsTheRateOfASlowerChannel(t *testing.T) {
 	}
 	for _, real := range []float64{30, 29.97, 30.05} {
 		for name, jitter := range jitters {
-			for _, fps := range []int{30, 25, 20, 15, 10, 1} {
+			for _, fps := range []int{30, 29, 28, 25, 20, 16, 15, 14, 10, 1} {
 				p := newPace(fps, 30)
 				start := time.Now()
 				var sent []time.Duration
@@ -24,12 +24,17 @@ func TestPaceIsEvenAndKeepsTheRateOfASlowerChannel(t *testing.T) {
 						sent = append(sent, at)
 					}
 				}
-				if want := 60 * fps; len(sent) < want*98/100-1 || len(sent) > want*102/100+1 {
+				if want := 60 * fps; len(sent) < want*99/100-1 || len(sent) > want*101/100+1 {
 					t.Errorf("%s, %v to %d fps: %d pictures in a minute, want %d", name, real, fps, len(sent), want)
 				}
-				// With 30 to 20 or 25 some are one picture of the camera apart, and some two.
+				// Each is half a picture of the camera from its time at most, unless there is
+				// one in its very time.
 				const camera, slack = time.Second / 30, 10 * time.Millisecond
-				least, most := camera*time.Duration(30/fps)-slack, camera*time.Duration((30+fps-1)/fps)+slack
+				every := time.Second / time.Duration(fps)
+				least, most := every-slack, every+slack
+				if 30%fps != 0 {
+					least, most = least-camera, most+camera
+				}
 				for i := range sent[1:] {
 					if gap := sent[i+1] - sent[i]; gap < least || gap > most {
 						t.Errorf("%s, %v to %d fps: %v between two, want from %v to %v", name, real, fps, gap, least, most)

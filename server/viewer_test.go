@@ -1,15 +1,21 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/jpeg"
 	"log/slog"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 
 	"github.com/bstkhq/go-camcast/internal/video"
@@ -22,12 +28,12 @@ type arrival struct {
 }
 
 func arrive(c *channel) *arrival {
-	a := &arrival{viewer: newViewer("", "", gortsplib.ProtocolTCP)}
+	a := &arrival{viewer: newViewer("", "", gortsplib.ProtocolTCP, nil)}
 	c.join(&gortsplib.ServerSession{}, a.viewer)
 	go func() {
 		if a.wait(nil) {
 			a.began = time.Since(a.since)
-			close(a.seated)
+			a.sit()
 		}
 	}()
 	return a
@@ -76,41 +82,211 @@ func TestAViewerBeginsWithAWholePictureThatIsNotOld(t *testing.T) {
 	}
 }
 
-func TestAnEncoderStartsAgainForAViewerThatWaitsTooLong(t *testing.T) {
+// rig is a compressed channel whose camera gives a picture when told to.
+type rig struct {
+	*channel
+	out   *counter
+	photo []byte
+	log   *bytes.Buffer // To be read once stopped.
+	stop  func()
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
+	var photo, lines bytes.Buffer
+	if err := jpeg.Encode(&photo, image.NewYCbCr(image.Rect(0, 0, 64, 48), image.YCbCrSubsampleRatio420), nil); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(&lines, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	camera := newCamera(ctx, "room", Capture{"test:", Size{64, 48}, 30}, log)
+	c := newChannel("room/live", camera, Channel{Format: "h264", Size: Size{64, 48}, FPS: 30, Bitrate: defaultBitrate, Encoder: "cpu"}, log)
+	if err := c.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	r := &rig{channel: c, out: &counter{}, photo: photo.Bytes(), log: &lines}
+	var workers sync.WaitGroup
+	workers.Go(func() { c.run(ctx, r.out) })
+	r.stop = func() { cancel(); workers.Wait() }
+	t.Cleanup(r.stop)
+	return r
+}
+
+// shoot gives a picture each 30 ms until there is what is waited for, or n are given.
+func (r *rig) shoot(n int, done func() bool) bool {
+	for range n {
+		if done() {
+			return true
+		}
+		r.camera.deliver(Frame{r.photo, time.Now(), 30})
+		time.Sleep(30 * time.Millisecond)
+	}
+	return done()
+}
+
+func (r *rig) sends() bool {
+	r.out.mu.Lock()
+	defer r.out.mu.Unlock()
+	return len(r.out.packets) > 0
+}
+
+func TestAnEncoderStartsAgainOnceForAViewerThatWaits(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	a := arrive(r.channel)
+	// The camera has nothing until long after the encoder starts again.
+	time.Sleep(2100 * time.Millisecond)
+	if !r.shoot(10, r.sends) {
+		t.Error("the viewer gets nothing once there are pictures")
+	}
+	select {
+	case <-a.turn:
+	default:
+		t.Error("its turn did not come")
+	}
+	r.stop()
+	if starts := strings.Count(r.log.String(), "msg=compressing "); starts != 2 {
+		t.Errorf("the encoder started %d times, want 2", starts)
+	}
+}
+
+func TestAnEncoderIsNotLateForAViewerThatHasBegun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
-		if !c.finished() {
+		start := time.Now()
+		if !c.finished(start) {
 			t.Error("it goes on with nobody")
 		}
 		arrive(c)
 		c.admit(0)
 		time.Sleep(time.Minute)
-		if c.finished() {
+		if c.finished(start) {
 			t.Error("it stops for a viewer that has begun")
 		}
 		arrive(c)
 		time.Sleep(overdue)
-		if c.finished() {
+		if c.finished(start) {
 			t.Error("it does not wait for the next whole picture")
 		}
 		time.Sleep(time.Millisecond)
-		if !c.finished() {
+		if !c.finished(start) {
 			t.Error("it lets a viewer wait more than there is between two whole pictures")
 		}
 		time.Sleep(longest)
 	})
 }
 
+func TestNothingIsCompressedOnceTheLastViewerLeaves(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	session := &gortsplib.ServerSession{}
+	v := newViewer("", "", gortsplib.ProtocolTCP, nil)
+	v.sit()
+	r.join(session, v)
+	if !r.shoot(100, r.sends) {
+		t.Fatal("the viewer gets nothing")
+	}
+	time.Sleep(100 * time.Millisecond)
+	r.leave(session, nil)
+	go r.shoot(5, func() bool { return false })
+	if n := r.out.during(300 * time.Millisecond); n > 0 {
+		t.Errorf("%d packets with nobody watching", n)
+	}
+}
+
+// slow is a computer that takes a while from a viewer's turn until it is ready.
+type slow struct {
+	*handler
+	delay time.Duration
+}
+
+func (s slow) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	response, err := s.handler.OnPlay(c)
+	time.Sleep(s.delay)
+	return response, err
+}
+
+func TestAViewerThatTakesTooLongToSitIsToldToComeBack(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		delay time.Duration
+		told  string
+	}{"in time": {seating / 4, ""}, "too late": {seating * 3 / 2, "503"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			channels := map[string]*channel{r.path: r.channel}
+			h := &handler{entering: map[*gortsplib.ServerConn]*viewer{}, channels: channels, streams: map[string]*gortsplib.ServerStream{}}
+			service := (&Server{config: Config{Listen: "127.0.0.1:0", Transports: []string{"tcp"}}, channels: channels}).service(h)
+			service.Handler = slow{h, c.delay}
+			listening := make(chan string, 1)
+			service.Listen = func(network, address string) (net.Listener, error) {
+				l, err := net.Listen(network, address)
+				if err == nil {
+					listening <- l.Addr().String()
+				}
+				return l, err
+			}
+			if err := service.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer service.Close()
+			if _, err := h.open(service, r.path); err != nil {
+				t.Fatal(err)
+			}
+			url, err := base.ParseURL("rtsp://" + <-listening + "/" + r.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tcp := gortsplib.ProtocolTCP
+			player := &gortsplib.Client{Scheme: url.Scheme, Host: url.Host, Protocol: &tcp}
+			if err := player.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer player.Close()
+			session, _, err := player.Describe(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := player.SetupAll(session.BaseURL, session.Medias); err != nil {
+				t.Fatal(err)
+			}
+			told := make(chan error, 1)
+			go func() {
+				_, err := player.Play(nil)
+				told <- err
+			}()
+			r.shoot(100, func() bool { return len(told) > 0 })
+			switch err := <-told; {
+			case c.told == "" && err != nil:
+				t.Error(err)
+			case c.told != "" && (err == nil || !strings.Contains(err.Error(), c.told)):
+				t.Errorf("it is told %v, want %s", err, c.told)
+			}
+		})
+	}
+}
+
 func TestTheOthersDoNotWaitForAViewerThatIsStuck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
+		expelled := 0
 		for range 3 {
-			c.join(&gortsplib.ServerSession{}, newViewer("", "", gortsplib.ProtocolTCP))
+			c.join(&gortsplib.ServerSession{}, newViewer("", "", gortsplib.ProtocolTCP, func() { expelled++ }))
 		}
 		start := time.Now()
 		c.admit(0)
 		if took := time.Since(start); took > seating {
 			t.Errorf("three that never sit hold a picture for %v, want %v at most", took, seating)
+		}
+		if expelled != 3 {
+			t.Errorf("%d are told to come back, want 3", expelled)
 		}
 	})
 }

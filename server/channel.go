@@ -154,7 +154,7 @@ func (c *channel) send(ctx context.Context, to stream) error {
 	defer look.Stop()
 	pace := newPace(c.config.FPS, c.camera.source.FPS)
 	backlog := backlog{every: c.interval()}
-	for !c.finished() {
+	for began := time.Now(); !c.finished(began); {
 		select {
 		case <-look.C:
 		case f, ok := <-frames:
@@ -174,8 +174,11 @@ func (c *channel) send(ctx context.Context, to stream) error {
 	return nil
 }
 
-// relay gives viewers what a camera's picture turns into.
+// relay gives viewers what a camera's picture turns into, if there is still any.
 func (c *channel) relay(to stream, packer packer, f Frame) error {
+	if any, _ := c.watching(); !any {
+		return nil
+	}
 	parcels, err := packer.pack(f)
 	for _, p := range parcels {
 		if p.whole {

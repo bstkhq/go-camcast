@@ -300,7 +300,7 @@ func (h *handler) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, e
 		return &base.Response{StatusCode: base.StatusNotFound}, nil
 	}
 	user, _ := c.Conn.UserData().(string)
-	v := newViewer(c.Conn.NetConn().RemoteAddr().String(), user, c.Session.Transport().Protocol)
+	v := newViewer(c.Conn.NetConn().RemoteAddr().String(), user, c.Session.Transport().Protocol, c.Session.Close)
 	channel.join(c.Session, v)
 	if !v.wait(h.stop) {
 		channel.leave(c.Session, errors.New("no picture to begin with"))
@@ -313,13 +313,15 @@ func (h *handler) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, e
 }
 
 // OnResponse implements gortsplib.ServerHandlerOnResponse. A viewer that is told to play gets
-// from then on what the channel sends.
-func (h *handler) OnResponse(conn *gortsplib.ServerConn, _ *base.Response) {
+// from then on what the channel sends. One that took too long is told that it cannot.
+func (h *handler) OnResponse(conn *gortsplib.ServerConn, response *base.Response) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if v, ok := h.entering[conn]; ok {
 		delete(h.entering, conn)
-		close(v.seated)
+		if !v.sit() {
+			*response = base.Response{StatusCode: base.StatusServiceUnavailable, Header: base.Header{"CSeq": response.Header["CSeq"]}}
+		}
 	}
 }
 

@@ -82,8 +82,8 @@ func TestAChannelStopsWithTheLastViewerAndGoesOnWithTheNext(t *testing.T) {
 			t.Errorf("%d packets with nobody watching", n)
 		}
 		first, second := &gortsplib.ServerSession{}, &gortsplib.ServerSession{}
-		c.join(first, newViewer("", "", gortsplib.ProtocolUDP))
-		c.join(first, newViewer("", "", gortsplib.ProtocolUDP)) // It played twice.
+		c.join(first, newViewer("", "", gortsplib.ProtocolUDP, nil))
+		c.join(first, newViewer("", "", gortsplib.ProtocolUDP, nil)) // It played twice.
 		if n := out.during(time.Minute); n < 590 {
 			t.Errorf("%d packets in a minute with a viewer, want 600", n)
 		}
@@ -91,7 +91,7 @@ func TestAChannelStopsWithTheLastViewerAndGoesOnWithTheNext(t *testing.T) {
 		if n := out.during(time.Minute); n > 1 {
 			t.Errorf("%d packets after the viewer left, want the last picture at most", n)
 		}
-		c.join(second, newViewer("", "", gortsplib.ProtocolTCP))
+		c.join(second, newViewer("", "", gortsplib.ProtocolTCP, nil))
 		if n := out.during(10 * time.Second); n < 95 {
 			t.Errorf("%d packets in 10 s with another viewer, want 100", n)
 		}

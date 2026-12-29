@@ -1,6 +1,8 @@
 package server_test
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -29,58 +31,69 @@ func needFFmpeg(t *testing.T) {
 	}
 }
 
-// unpacker returns what makes pictures of a compressed video's packets, whether one is whole,
-// and whether viewers were told its parameters.
-func unpacker(t *testing.T, session *description.Session) (*description.Media, format.Format, func(*rtp.Packet) ([][]byte, uint32, error), func([][]byte) bool, bool) {
-	t.Helper()
+// unpacker returns what makes pictures of a compressed video's packets, and tells whether one
+// is whole. It fails if viewers were not told the video's parameters.
+func unpacker(session *description.Session) (*description.Media, format.Format, func(*rtp.Packet) ([][]byte, uint32, error), func([][]byte) bool, error) {
 	var video4 *format.H264
-	if media := session.FindFormat(&video4); media != nil {
+	if media := session.FindFormat(&video4); media != nil && len(video4.SPS) > 0 && len(video4.PPS) > 0 {
 		d, err := video4.CreateDecoder()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return media, video4, d.Decode2, h264.IsRandomAccess, len(video4.SPS) > 0 && len(video4.PPS) > 0
+		return media, video4, d.Decode2, h264.IsRandomAccess, err
 	}
 	var video5 *format.H265
-	media := session.FindFormat(&video5)
-	if media == nil {
-		t.Fatal("no compressed video")
+	if media := session.FindFormat(&video5); media != nil && len(video5.VPS) > 0 && len(video5.SPS) > 0 && len(video5.PPS) > 0 {
+		d, err := video5.CreateDecoder()
+		return media, video5, d.Decode2, h265.IsRandomAccess, err
 	}
-	d, err := video5.CreateDecoder()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return media, video5, d.Decode2, h265.IsRandomAccess, len(video5.VPS) > 0 && len(video5.SPS) > 0 && len(video5.PPS) > 0
+	return nil, nil, nil, nil, errors.New("no compressed video that says its parameters")
 }
 
 // visit watches a compressed channel until it has n pictures, and returns whether the first
 // one was whole and how long the rest took.
 func visit(t *testing.T, address string, n int) (whole bool, took time.Duration) {
 	t.Helper()
-	url, err := base.ParseURL(address)
+	whole, took, err := see(address, n)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return whole, took
+}
+
+// describe asks for a channel until it is there.
+func describe(url *base.URL) (*gortsplib.Client, *description.Session, error) {
 	tcp := gortsplib.ProtocolTCP
-	var c *gortsplib.Client
-	var session *description.Session
-	wait(t, "channel at "+address, func() bool {
-		c = &gortsplib.Client{Scheme: url.Scheme, Host: url.Host, Protocol: &tcp}
+	for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		c := &gortsplib.Client{Scheme: url.Scheme, Host: url.Host, Protocol: &tcp}
 		if err := c.Start(); err != nil {
-			t.Fatal(err)
+			return nil, nil, err
 		}
-		if session, _, err = c.Describe(url); err != nil {
-			c.Close()
+		session, _, err := c.Describe(url)
+		if err == nil {
+			return c, session, nil
 		}
-		return err == nil
-	})
+		c.Close()
+		if time.Since(start) > 10*time.Second {
+			return nil, nil, err
+		}
+	}
+}
+
+// see is visit for any goroutine.
+func see(address string, n int) (whole bool, took time.Duration, err error) {
+	url, err := base.ParseURL(address)
+	if err != nil {
+		return false, 0, err
+	}
+	c, session, err := describe(url)
+	if err != nil {
+		return false, 0, err
+	}
 	defer c.Close()
-	media, video, unpack, isWhole, told := unpacker(t, session)
-	if !told {
-		t.Errorf("%s does not say its parameters", address)
+	media, video, unpack, isWhole, err := unpacker(session)
+	if err != nil {
+		return false, 0, err
 	}
 	if _, err := c.Setup(session.BaseURL, media, 0, 0); err != nil {
-		t.Fatal(err)
+		return false, 0, err
 	}
 	pictures := make(chan [][]byte, 1000)
 	c.OnPacketRTP(media, video, func(p *rtp.Packet) {
@@ -89,7 +102,7 @@ func visit(t *testing.T, address string, n int) (whole bool, took time.Duration)
 		}
 	})
 	if _, err := c.Play(nil); err != nil {
-		t.Fatal(err)
+		return false, 0, err
 	}
 	var start time.Time
 	for i := range n {
@@ -99,10 +112,10 @@ func visit(t *testing.T, address string, n int) (whole bool, took time.Duration)
 				whole, start = isWhole(units), time.Now()
 			}
 		case <-time.After(15 * time.Second):
-			t.Fatalf("%d pictures of %s, want %d", i, address, n)
+			return false, 0, fmt.Errorf("%d pictures of %s, want %d", i, address, n)
 		}
 	}
-	return whole, time.Since(start)
+	return whole, time.Since(start), nil
 }
 
 func TestACompressedChannelWorksOnlyWhileWatched(t *testing.T) {
@@ -145,7 +158,12 @@ func TestEachViewerBeginsWithAWholePicture(t *testing.T) {
 				}
 			}
 			var others sync.WaitGroup
-			others.Go(func() { visit(t, address, 100) })
+			defer others.Wait()
+			others.Go(func() {
+				if _, _, err := see(address, 100); err != nil {
+					t.Error(err)
+				}
+			})
 			for range 3 {
 				time.Sleep(130 * time.Millisecond)
 				if whole, _ := visit(t, address, 3); !whole {

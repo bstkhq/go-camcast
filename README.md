@@ -201,4 +201,5 @@ MIT, see [LICENSE](LICENSE). What it uses has licenses of its own:
 | x264, x265 | GPL 2 or later, or commercial | Only inside an FFmpeg that has them |
 
 If you ship FFmpeg with your program, its license is yours to follow. A build without x264
-and x265 still compresses with the graphics card or, for H.264, OpenH264, if it has them. A `jpeg` channel compresses nothing.
+and x265 still compresses with the graphics card or, for H.264, OpenH264, if it has them.
+A `jpeg` channel compresses nothing.
