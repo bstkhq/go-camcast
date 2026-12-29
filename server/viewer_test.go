@@ -47,7 +47,8 @@ func TestAViewerBeginsWithAWholePictureThatIsNotOld(t *testing.T) {
 	}{
 		"at once":              {[]time.Duration{fast}, 0},
 		"after an old one":     {[]time.Duration{slow, fast}, time.Second},
-		"where all are old":    {[]time.Duration{slow, slow, slow}, 2 * time.Second},
+		"where all are old":    {[]time.Duration{slow, slow}, time.Second},
+		"nearly too old":       {[]time.Duration{late - time.Millisecond, fast}, time.Second},
 		"where there are none": {nil, 0},
 		"with a turn too late": {[]time.Duration{slow}, 0},
 	} {
@@ -287,6 +288,26 @@ func TestTheOthersDoNotWaitForAViewerThatIsStuck(t *testing.T) {
 		}
 		if expelled != 3 {
 			t.Errorf("%d are told to come back, want 3", expelled)
+		}
+	})
+}
+
+func TestAPictureIsNotOldWhenOneOfTwoViewersIsStuck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, age := range []time.Duration{0, 60 * time.Millisecond, late - settling} {
+			c := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
+			ready := arrive(c)
+			c.join(&gortsplib.ServerSession{}, newViewer("", "", gortsplib.ProtocolTCP, func() {}))
+			start := time.Now()
+			c.admit(age)
+			select {
+			case <-ready.seated:
+			default:
+				t.Error("the one that is ready does not begin")
+			}
+			if old := age + time.Since(start); old > late {
+				t.Errorf("a picture %v old is sent when it is %v old, want %v at most", age, old, late)
+			}
 		}
 	})
 }

@@ -186,21 +186,16 @@ func TestACompressedChannelWithNoPicturesSaysSo(t *testing.T) {
 	room.Capture.Device = "file:" + t.TempDir() + "/none"
 	room.Channels["live"] = server.Channel{Format: "h264", Encoder: "cpu"}
 	c.Cameras["room"] = room
-	_, log := serve(t, c)
-	wait(t, "encoder", func() bool { return log.count("encoder found") == 1 })
+	serve(t, c)
 	url, err := base.ParseURL("rtsp://" + c.Listen + "/room/live")
 	if err != nil {
 		t.Fatal(err)
 	}
-	viewer := &gortsplib.Client{Scheme: url.Scheme, Host: url.Host}
-	if err := viewer.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer viewer.Close()
-	session, _, err := viewer.Describe(url)
+	viewer, session, err := describe(url)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer viewer.Close()
 	if err := viewer.SetupAll(session.BaseURL, session.Medias); err != nil {
 		t.Fatal(err)
 	}

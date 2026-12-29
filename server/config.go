@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"regexp"
@@ -103,7 +104,7 @@ func (b *Bitrate) UnmarshalText(text []byte) error {
 	}
 	value, err := strconv.ParseFloat(number, 64)
 	if rate := value * unit; err == nil && rate >= 1 && rate <= float64(highestBitrate) {
-		*b = Bitrate(rate)
+		*b = Bitrate(math.Round(rate))
 		return nil
 	}
 	return fmt.Errorf("bitrate %q, want one as 7M or 800k", text)

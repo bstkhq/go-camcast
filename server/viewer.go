@@ -8,9 +8,12 @@ import (
 )
 
 const (
-	// late is how old a picture is that a player should not begin with. One that gets it and
-	// the next ones on time, as VLC, keeps the difference as delay for as long as it watches.
+	// late is how old a picture is, as it is sent, that a player should not begin with. One that
+	// gets it and the next ones on time, as VLC, keeps the difference as delay for as long as it
+	// watches.
 	late = 150 * time.Millisecond
+	// settling is the least of that time that is left for viewers to get ready.
+	settling = 50 * time.Millisecond
 	// patience is how long a viewer waits for one that is not. On a computer where all of
 	// them are late, it begins with that.
 	patience = time.Second
@@ -20,8 +23,9 @@ const (
 	// longest is how long a viewer waits in all, less than the time that players give a server
 	// to answer.
 	longest = 2500 * time.Millisecond
-	// seating is how long the others wait for one that begins, at most. One that takes longer
-	// would begin in the middle, so it is told to come back.
+	// seating is how long the others wait for one that begins with an old picture. One that
+	// takes longer, or longer than a new one has, would begin in the middle, so it is told to
+	// come back.
 	seating = 200 * time.Millisecond
 )
 
@@ -75,7 +79,11 @@ func (v *viewer) wait(stop <-chan struct{}) bool {
 // admit gives their turn to the viewers that can begin with the next picture, which is a whole
 // one of some age, and waits until they are ready for it.
 func (c *channel) admit(age time.Duration) {
-	limit := time.NewTimer(seating)
+	left := seating
+	if fresh(age) {
+		left = late - age
+	}
+	limit := time.NewTimer(left)
 	defer limit.Stop()
 	for _, v := range c.beginners(age) {
 		select {
@@ -87,12 +95,15 @@ func (c *channel) admit(age time.Duration) {
 	}
 }
 
+// fresh reports whether a picture of some age can be sent before it is late.
+func fresh(age time.Duration) bool { return age <= late-settling }
+
 func (c *channel) beginners(age time.Duration) []*viewer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []*viewer
 	for _, v := range c.viewers {
-		if !v.begun && (age <= late || time.Since(v.since) > patience) {
+		if !v.begun && (fresh(age) || time.Since(v.since) >= patience) {
 			v.begun = true
 			close(v.turn)
 			out = append(out, v)

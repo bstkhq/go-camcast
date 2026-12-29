@@ -35,6 +35,15 @@ func read(t *testing.T, text string) (Config, error) {
 	return c.complete()
 }
 
+func TestABitrateIsTheSameInAnyUnit(t *testing.T) {
+	for text, want := range map[string]Bitrate{"1001": 1001, "1.001k": 1001, "1000001": 1000001, "1.000001M": 1000001, "7M": 7000000, "800k": 800000} {
+		var got Bitrate
+		if err := got.UnmarshalText([]byte(text)); err != nil || got != want {
+			t.Errorf("%s is %d, want %d, with %v", text, got, want, err)
+		}
+	}
+}
+
 func TestConfigFillsWhatIsNotSaid(t *testing.T) {
 	c, err := read(t, usual)
 	if err != nil {
