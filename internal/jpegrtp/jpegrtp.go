@@ -78,7 +78,7 @@ func checkFrame(body []byte) error {
 	if len(body) != 15 || body[0] != 8 || body[5] != 3 {
 		return errors.New("RTP carries only JPEG of three components and 8 bits")
 	}
-	if err := checkSize(int(binary.BigEndian.Uint16(body[3:])), int(binary.BigEndian.Uint16(body[1:]))); err != nil {
+	if err := CheckSize(int(binary.BigEndian.Uint16(body[3:])), int(binary.BigEndian.Uint16(body[1:]))); err != nil {
 		return err
 	}
 	// How many samples each component has, in nibbles across and down.
@@ -89,8 +89,9 @@ func checkFrame(body []byte) error {
 	return nil
 }
 
-func checkSize(width, height int) error {
-	if width == 0 || height == 0 {
+// CheckSize refuses the sizes that RTP cannot carry a JPEG of.
+func CheckSize(width, height int) error {
+	if width <= 0 || height <= 0 {
 		return errNoSize
 	}
 	if width > maxSide || height > maxSide {

@@ -152,3 +152,24 @@ func TestStripSaysWhyAPictureCannotTravel(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlySizesThatRTPCarriesAreAccepted(t *testing.T) {
+	for _, c := range []struct {
+		width, height int
+		want          string
+	}{
+		{1920, 1080, ""},
+		{2040, 8, ""},
+		{2048, 1080, "up to 2040"},
+		{1080, 2048, "up to 2040"},
+		{321, 240, "multiples of 8"},
+		{320, 241, "multiples of 8"},
+		{0, 240, "without a size"},
+		{-8, 240, "without a size"},
+		{320, -8, "without a size"},
+	} {
+		if err := CheckSize(c.width, c.height); (err != nil) != (c.want != "") || err != nil && !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%dx%d: error %v, want one about %q", c.width, c.height, err, c.want)
+		}
+	}
+}
