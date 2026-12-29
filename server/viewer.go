@@ -14,11 +14,12 @@ const (
 	late = 150 * time.Millisecond
 	// settling is the least of that time that is left for viewers to get ready.
 	settling = 50 * time.Millisecond
-	// patience is how long a viewer waits for one that is not. On a computer where all of
-	// them are late, it begins with that.
+	// patience is how long a viewer waits for one that is not. On a computer where they are
+	// late one after another, it begins with one that is.
 	patience = time.Second
-	// overdue is how long before the encoder starts again, to have a whole one at once. A new
-	// one has as long, so it happens once at most for each viewer.
+	// overdue is how long a viewer waits with no whole picture at all before the encoder starts
+	// again, to have one at once. A new encoder has as long, so it happens once at most for
+	// each viewer.
 	overdue = 1500 * time.Millisecond
 	// longest is how long a viewer waits in all, less than the time that players give a server
 	// to answer.
@@ -98,12 +99,23 @@ func (c *channel) admit(age time.Duration) {
 // fresh reports whether a picture of some age can be sent before it is late.
 func fresh(age time.Duration) bool { return age <= late-settling }
 
+// opened says that an encoder begins.
+func (c *channel) opened() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.whole, c.slow = time.Now(), 0
+}
+
 func (c *channel) beginners(age time.Duration) []*viewer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.whole, c.slow = time.Now(), c.slow+1
+	if fresh(age) {
+		c.slow = 0
+	}
 	var out []*viewer
 	for _, v := range c.viewers {
-		if !v.begun && (fresh(age) || time.Since(v.since) >= patience) {
+		if !v.begun && (fresh(age) || c.slow > 1 && time.Since(v.since) >= patience) {
 			v.begun = true
 			close(v.turn)
 			out = append(out, v)
@@ -112,13 +124,13 @@ func (c *channel) beginners(age time.Duration) []*viewer {
 	return out
 }
 
-// finished reports whether nobody watches, or someone has waited so long for a whole picture
-// of an encoder that it is better to start again. It is given when that one began.
-func (c *channel) finished(began time.Time) bool {
+// finished reports whether nobody watches, or someone waits and there has been no whole picture
+// for so long that it is better to start again.
+func (c *channel) finished() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, v := range c.viewers {
-		if !v.begun && min(time.Since(v.since), time.Since(began)) > overdue {
+		if !v.begun && min(time.Since(v.since), time.Since(c.whole)) > overdue {
 			return true
 		}
 	}

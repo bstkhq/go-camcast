@@ -160,23 +160,23 @@ func TestAnEncoderStartsAgainOnceForAViewerThatWaits(t *testing.T) {
 func TestAnEncoderIsNotLateForAViewerThatHasBegun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
-		start := time.Now()
-		if !c.finished(start) {
+		c.opened()
+		if !c.finished() {
 			t.Error("it goes on with nobody")
 		}
 		arrive(c)
 		c.admit(0)
 		time.Sleep(time.Minute)
-		if c.finished(start) {
+		if c.finished() {
 			t.Error("it stops for a viewer that has begun")
 		}
 		arrive(c)
 		time.Sleep(overdue)
-		if c.finished(start) {
+		if c.finished() {
 			t.Error("it does not wait for the next whole picture")
 		}
 		time.Sleep(time.Millisecond)
-		if !c.finished(start) {
+		if !c.finished() {
 			t.Error("it lets a viewer wait more than there is between two whole pictures")
 		}
 		time.Sleep(longest)
@@ -290,6 +290,44 @@ func TestTheOthersDoNotWaitForAViewerThatIsStuck(t *testing.T) {
 			t.Errorf("%d are told to come back, want 3", expelled)
 		}
 	})
+}
+
+func TestOneLatePictureIsNotTakenForASlowComputer(t *testing.T) {
+	const fast, slow = 30 * time.Millisecond, 400 * time.Millisecond
+	for name, c := range map[string]struct {
+		before []time.Duration // The ages of the whole pictures before the viewer comes.
+		then   []time.Duration // And from then on, the first one after 1.3 s, and each second.
+		began  time.Duration
+	}{
+		"one late":          {[]time.Duration{fast, fast}, []time.Duration{slow, fast}, 2300 * time.Millisecond},
+		"one late of three": {[]time.Duration{slow, slow, fast}, []time.Duration{slow, fast}, 2300 * time.Millisecond},
+		"always late":       {[]time.Duration{slow, slow}, []time.Duration{slow, slow}, 1300 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				channel := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
+				channel.opened()
+				for _, age := range c.before {
+					channel.admit(age)
+				}
+				a := arrive(channel)
+				time.Sleep(1300 * time.Millisecond)
+				for _, age := range c.then {
+					channel.admit(age)
+					for range 10 {
+						if channel.finished() {
+							t.Error("the encoder starts again though whole pictures come")
+						}
+						time.Sleep(100 * time.Millisecond)
+					}
+				}
+				time.Sleep(longest)
+				if a.began != c.began {
+					t.Errorf("began after %v, want %v", a.began, c.began)
+				}
+			})
+		})
+	}
 }
 
 func TestAPictureIsNotOldWhenOneOfTwoViewersIsStuck(t *testing.T) {

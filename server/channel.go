@@ -67,6 +67,8 @@ type channel struct {
 	mu      sync.Mutex
 	viewers map[*gortsplib.ServerSession]*viewer
 	watched chan struct{} // Holds one when a viewer comes.
+	whole   time.Time     // When the encoder began, or gave its last whole picture.
+	slow    int           // How many of these came late one after another.
 }
 
 func newChannel(path string, camera *Camera, config Channel, log *slog.Logger) *channel {
@@ -154,7 +156,7 @@ func (c *channel) send(ctx context.Context, to stream) error {
 	defer look.Stop()
 	pace := newPace(c.config.FPS, c.camera.source.FPS)
 	backlog := backlog{every: c.interval()}
-	for began := time.Now(); !c.finished(began); {
+	for c.opened(); !c.finished(); {
 		select {
 		case <-look.C:
 		case f, ok := <-frames:
