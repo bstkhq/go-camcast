@@ -1,0 +1,14 @@
+# Shares a test picture on this computer alone. To share a camera, write its device and
+# this computer's address.
+listen: "127.0.0.1:8554"
+cameras:
+  room:
+    # On Linux, a path as /dev/v4l/by-id/usb-...-index0. On Windows, the camera's name.
+    capture: {device: "test:", size: 1280x720, fps: 30}
+    channels:
+      # As the camera gives it: the least delay and no work, but ten times the network.
+      original: {format: jpeg}
+      # Compressed, only while someone watches.
+      live: {format: h264, bitrate: 6M}
+      # Small, for a recorder.
+      small: {format: h264, size: 640x360, fps: 15, bitrate: 800k}
