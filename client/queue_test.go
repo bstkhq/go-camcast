@@ -15,6 +15,21 @@ func names(q *queue) (out string) {
 	return out
 }
 
+func TestTheDoubtsOfAPictureThatIsDroppedGoWithTheNextWholeOne(t *testing.T) {
+	q := newQueue("h264")
+	whole := func(doubts int) compressed {
+		return compressed{arrived: arrived{data: []byte("A"), whole: true, doubts: doubts}}
+	}
+	for range q.room {
+		q.push(whole(1))
+	}
+	q.push(compressed{arrived: arrived{data: []byte("b")}})
+	q.push(whole(2))
+	if p, ok := q.pop(); !ok || p.doubts != q.room+2 {
+		t.Errorf("%+v, want the doubts of all", p)
+	}
+}
+
 func TestQueueNeverGivesAPictureWithoutTheOnesItNeeds(t *testing.T) {
 	q := newQueue(video.H264)
 	q.push(compressed{arrived: arrived{data: []byte("a")}}) // Before any whole one.

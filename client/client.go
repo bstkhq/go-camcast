@@ -243,7 +243,7 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	log.Info("watching", "format", t.codec)
 	ended := make(chan error, 1)
 	go func() { ended <- conn.Wait() }()
-	return c.decode(ctx, &reader{decoder, described, &t.proven, c.skip}, pictures, ended)
+	return c.decode(ctx, &reader{Decoder: decoder, good: described, proven: &t.proven, skip: c.skip}, pictures, ended)
 }
 
 // decode makes pictures ready until the connection ends or nothing comes.
@@ -286,6 +286,7 @@ type reader struct {
 	good   []byte
 	proven *proven
 	skip   func(pictures int)
+	doubts int // Those of the whole pictures since the last one that could be read.
 }
 
 // read decodes a picture. A whole one that cannot be read with the newest parameters is read
@@ -295,8 +296,9 @@ func (r *reader) read(p compressed) (*image.RGBA, time.Time, error) {
 	if !p.whole {
 		return picture, captured, err
 	}
+	r.doubts += p.doubts
 	if err == nil {
-		r.good = p.parameters
+		r.good, r.doubts = p.parameters, 0
 		r.proven.add(p.names)
 		return picture, captured, nil
 	}
@@ -304,7 +306,8 @@ func (r *reader) read(p compressed) (*image.RGBA, time.Time, error) {
 		return picture, captured, err
 	}
 	if picture, captured, err = r.Decode(slices.Concat(r.good, p.data), p.captured); err == nil {
-		r.skip(p.doubts) // They were pictures.
+		r.skip(r.doubts) // They were pictures.
+		r.doubts = 0
 	}
 	return picture, captured, err
 }

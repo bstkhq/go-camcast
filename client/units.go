@@ -263,7 +263,8 @@ func sequence265(unit []byte) (parameters, bool) {
 func picture265(unit []byte) (parameters, bool) {
 	var p h265.PPS
 	err := p.Unmarshal(unit)
-	return parameters{id: p.ID, of: p.SPSID, needs: 33}, err == nil && p.ID < 64
+	// The shortest there may be has 31 bits. FFmpeg takes what is missing for zeros.
+	return parameters{id: p.ID, of: p.SPSID, needs: 33}, err == nil && p.ID < 64 && len(unit) >= 6
 }
 
 // end is the last byte of a unit whose body fills whole ones.

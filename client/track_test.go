@@ -179,6 +179,16 @@ func unit(text string) []byte {
 	return out
 }
 
+func TestParametersThatEndTooSoonAreADamagedPicture(t *testing.T) {
+	track, err := h265Track(&format.H265{PayloadTyp: 96, VPS: video5, SPS: sequence5, PPS: picture5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := track.add(packet(0, true, unit("4401c0"))); len(got) != 1 || got[0].data != nil {
+		t.Errorf("%+v, want a broken picture", got)
+	}
+}
+
 func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
 	track := track264(t)
 	comment := []byte{6, 5, 2, 7, 7, 0x80}
@@ -357,8 +367,8 @@ func TestParametersOnTheirOwnAreForAWholePictureUntilOneProvesThem(t *testing.T)
 		broken := 0
 		for i, unit := range c.units {
 			for _, p := range track.add(packet(i, true, unit)) {
-				if p.data == nil {
-					broken++
+				if !p.whole {
+					broken += p.doubts
 				} else if c.reads {
 					track.proven.add(p.names)
 				}
@@ -368,6 +378,24 @@ func TestParametersOnTheirOwnAreForAWholePictureUntilOneProvesThem(t *testing.T)
 		if fmt.Sprint(got) != c.want || broken != c.broken {
 			t.Errorf("%s: sees %v and %d broken, want %s and %d", name, got, broken, c.want, c.broken)
 		}
+	}
+}
+
+func TestNothingIsKeptForEachOfManyParameters(t *testing.T) {
+	track, q := track264(t), newQueue("h264")
+	see(track.add(packet(0, true, sequence1)), q)
+	const times = 100000
+	for i := range times {
+		if got := track.add(packet(1+i, true, picture1)); len(got) > 0 {
+			t.Fatalf("%+v of no picture", got)
+		}
+	}
+	if kept := len(track.between.units) + len(track.between.parameters); kept > 2 {
+		t.Errorf("%d units are kept, want 2", kept)
+	}
+	got := track.add(packet(times+1, true, slices264[1][0]))
+	if len(got) != 1 || q.add(got[0], time.Time{}) != times+2 {
+		t.Errorf("%d pictures, want one that skips all of them", len(got))
 	}
 }
 

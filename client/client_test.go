@@ -408,12 +408,16 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 	for name, c := range map[string]struct {
 		codec             string
 		bad               func() []byte
-		order             []int // The pictures sent, and -1 for the parameters.
+		order             []int // The pictures sent, -1 for the parameters, and others that nobody can read.
 		pictures, skipped uint64
 	}{
 		"h264 before one that needs others": {"h264", bad4, []int{0, -1, 2, 0, 0}, 3, 2},
 		"h265 before one that needs others": {"h265", bad5, []int{0, -1, 2, 0, 0}, 3, 2},
 		"h264 before a whole one":           {"h264", bad4, []int{0, -1, 0, 1, 0}, 4, 1},
+		"h264 before another broken one":    {"h264", bad4, []int{0, -1, -2, 0, 0}, 3, 2},
+		"h265 before another broken one":    {"h265", bad5, []int{0, -1, -3, 0, 0}, 3, 2},
+		"h264 before one without its start": {"h264", bad4, []int{0, -1, -4, 0, 0}, 3, 2},
+		"h264 before a whole one cut":       {"h264", bad4, []int{0, -1, -5, 0, 0}, 3, 2},
 		"h264 twice":                        {"h264", bad4, []int{0, -1, 0, -1, 2, 0}, 3, 3},
 		"h265 twice":                        {"h265", bad5, []int{0, -1, 0, -1, 2, 0}, 3, 3},
 	} {
@@ -425,9 +429,18 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 			shades := camera.sent
 			camera.sent = nil
 			for _, i := range c.order {
-				if i < 0 {
+				switch i {
+				case -1:
 					camera.sent = append(camera.sent, [][]byte{c.bad()})
-				} else {
+				case -2:
+					camera.sent = append(camera.sent, [][]byte{{0x18, 0, 9, 1}})
+				case -3:
+					camera.sent = append(camera.sent, [][]byte{{0x60, 1, 0, 9, 1}})
+				case -4:
+					camera.sent = append(camera.sent, [][]byte{{0x41, 0x48, 2}})
+				case -5:
+					camera.sent = append(camera.sent, [][]byte{shades[0][0][:len(shades[0][0])/2]})
+				default:
 					camera.sent = append(camera.sent, shades[i])
 				}
 			}
