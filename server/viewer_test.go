@@ -28,13 +28,17 @@ type arrival struct {
 }
 
 func arrive(c *channel) *arrival {
-	a := &arrival{viewer: newViewer("", "", gortsplib.ProtocolTCP, nil)}
-	c.join(&gortsplib.ServerSession{}, a.viewer)
+	session := &gortsplib.ServerSession{}
+	leave := func() { c.leave(session, nil) }
+	a := &arrival{viewer: newViewer("", "", gortsplib.ProtocolTCP, leave)}
+	c.join(session, a.viewer)
 	go func() {
-		if a.wait(nil) {
-			a.began = time.Since(a.since)
-			a.sit()
+		if !a.wait(nil) {
+			leave()
+			return
 		}
+		a.began = time.Since(a.since)
+		a.sit()
 	}()
 	return a
 }
@@ -307,6 +311,8 @@ func TestOneLatePictureIsNotTakenForASlowComputer(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				channel := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
 				channel.opened()
+				arrive(channel)
+				channel.admit(fast)
 				for _, age := range c.before {
 					channel.admit(age)
 				}
@@ -328,6 +334,45 @@ func TestOneLatePictureIsNotTakenForASlowComputer(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAComputerIsAsSlowWithAnotherEncoder(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	a := arrive(r.channel)
+	// A whole picture each two seconds, more than a viewer waits for before the encoder starts
+	// again, and all of them late.
+	for range 40 {
+		r.camera.deliver(Frame{r.photo, time.Now().Add(-400 * time.Millisecond), 30})
+		time.Sleep(66 * time.Millisecond)
+	}
+	r.stop()
+	if a.began == 0 || a.began > 2*time.Second {
+		t.Errorf("began after %v, want the first picture of the second encoder", a.began)
+	}
+	if starts := strings.Count(r.log.String(), "msg=compressing "); starts != 2 {
+		t.Errorf("the encoder started %d times, want 2", starts)
+	}
+}
+
+func TestAComputerIsNotSlowForWhatTheViewersBeforeSaw(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newChannel("room/live", nil, Channel{Format: "h264"}, slog.New(slog.DiscardHandler))
+		c.opened()
+		arrive(c)
+		c.admit(400 * time.Millisecond)
+		time.Sleep(time.Hour) // It left long ago.
+		a := arrive(c)
+		c.opened()
+		time.Sleep(patience)
+		c.admit(400 * time.Millisecond)
+		time.Sleep(time.Second)
+		c.admit(0)
+		synctest.Wait()
+		if want := patience + time.Second; a.began != want {
+			t.Errorf("began after %v, want %v", a.began, want)
+		}
+	})
 }
 
 func TestAPictureIsNotOldWhenOneOfTwoViewersIsStuck(t *testing.T) {

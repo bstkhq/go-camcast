@@ -68,7 +68,9 @@ type channel struct {
 	viewers map[*gortsplib.ServerSession]*viewer
 	watched chan struct{} // Holds one when a viewer comes.
 	whole   time.Time     // When the encoder began, or gave its last whole picture.
-	slow    int           // How many of these came late one after another.
+	// slow is how many of these came late one after another, of one encoder or several, since
+	// there is somebody to watch.
+	slow int
 }
 
 func newChannel(path string, camera *Camera, config Channel, log *slog.Logger) *channel {
@@ -93,6 +95,9 @@ func (c *channel) join(session *gortsplib.ServerSession, v *viewer) {
 	}
 	if again {
 		return
+	}
+	if len(c.viewers) == 0 {
+		c.slow = 0
 	}
 	c.viewers[session] = v
 	c.log.Info("viewer came", "address", v.address, "user", v.user, "transport", v.protocol, "watching", len(c.viewers))

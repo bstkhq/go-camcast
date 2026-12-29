@@ -103,7 +103,7 @@ func fresh(age time.Duration) bool { return age <= late-settling }
 func (c *channel) opened() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.whole, c.slow = time.Now(), 0
+	c.whole = time.Now()
 }
 
 func (c *channel) beginners(age time.Duration) []*viewer {
