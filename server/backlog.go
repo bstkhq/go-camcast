@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"time"
 )
 
@@ -28,8 +29,9 @@ func (b *backlog) sent(took time.Duration) {
 	}
 }
 
-// slow reports whether the last pictures left too little time to catch up. Their mean counts
-// also the few that take long among many that do not.
+// slow reports whether the last pictures left no time to catch up. Either most of them took
+// about as long as there is, or a few took so long that all together took more. A single stop
+// does neither.
 func (b *backlog) slow() bool {
 	if len(b.took) < remembered {
 		return false
@@ -38,7 +40,8 @@ func (b *backlog) slow() bool {
 	for _, took := range b.took {
 		all += took
 	}
-	return all/remembered > b.every*9/10
+	usual := slices.Sorted(slices.Values(b.took))[remembered/2]
+	return usual > b.every*9/10 || all/remembered > b.every
 }
 
 // next returns the picture to send after f was taken from frames.

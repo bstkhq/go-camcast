@@ -42,19 +42,24 @@ func simulate(n int, takes func(i int) time.Duration) []outcome {
 }
 
 func TestAfterAStopEveryPictureGoesAndTheDelayComesBack(t *testing.T) {
-	const usual, stop = 14 * time.Millisecond, 150 * time.Millisecond
-	out := simulate(300, func(i int) time.Duration {
-		if i%100 == 50 {
-			return stop
+	const stop = 150 * time.Millisecond
+	for _, c := range []struct {
+		usual time.Duration
+		back  int // How many pictures it needs to catch up.
+	}{{14 * time.Millisecond, 10}, {26 * time.Millisecond, 20}, {29 * time.Millisecond, 30}} {
+		out := simulate(300, func(i int) time.Duration {
+			if i%100 == 50 {
+				return stop
+			}
+			return c.usual
+		})
+		if len(out) != 300 {
+			t.Errorf("at %v a picture it sent %d of 300", c.usual, len(out))
 		}
-		return usual
-	})
-	if len(out) != 300 {
-		t.Errorf("sent %d pictures of 300", len(out))
-	}
-	for _, o := range out {
-		if since := o.number % 100; (since < 50 || since > 60) && o.delay != usual {
-			t.Errorf("picture %d is %v old, want %v as before the stop", o.number, o.delay, usual)
+		for _, o := range out {
+			if since := o.number % 100; (since < 50 || since > 50+c.back) && o.delay != c.usual {
+				t.Errorf("at %v a picture, number %d is %v old, want as before the stop", c.usual, o.number, o.delay)
+			}
 		}
 	}
 }
