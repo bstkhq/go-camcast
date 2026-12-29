@@ -72,8 +72,12 @@ func config(t *testing.T) server.Config {
 	return server.Config{
 		Listen: fmt.Sprintf("%s:%d", address, port), UDPPort: port,
 		Cameras: map[string]server.CameraConfig{"room": {
-			Capture:  server.Capture{Device: "file:" + recording(t, color.RGBA{200, 40, 40, 255}), Size: server.Size{Width: 320, Height: 240}, FPS: 30},
-			Channels: map[string]server.Channel{"original": {Format: "jpeg"}},
+			Capture: server.Capture{Device: "file:" + recording(t, color.RGBA{200, 40, 40, 255}), Size: server.Size{Width: 320, Height: 240}, FPS: 30},
+			Channels: map[string]server.Channel{
+				"original": {Format: "jpeg"},
+				"h264":     {Format: "h264", Encoder: "cpu"},
+				"h265":     {Format: "h265", Encoder: "cpu"},
+			},
 		}},
 	}
 }
@@ -113,11 +117,15 @@ func wait(t *testing.T, what string, done func() bool) {
 
 func TestClientSeesWhatTheCameraSees(t *testing.T) {
 	t.Parallel()
-	c := config(t)
-	serve(t, c)
-	for name, transport := range map[string]client.Transport{"tcp": client.TCP, "udp": client.UDP} {
-		t.Run(name, func(t *testing.T) {
-			watcher := watch(t, "rtsp://"+c.Listen+"/room/original", transport)
+	served := config(t)
+	serve(t, served)
+	address := served.Listen
+	for _, c := range []struct {
+		channel   string
+		transport client.Transport
+	}{{"original", client.TCP}, {"original", client.UDP}, {"h264", client.TCP}, {"h264", client.UDP}, {"h265", client.TCP}, {"h265", client.UDP}} {
+		t.Run(fmt.Sprint(c.channel, " ", c.transport), func(t *testing.T) {
+			watcher := watch(t, "rtsp://"+address+"/room/"+c.channel, c.transport)
 			var p client.Picture
 			wait(t, "picture with its time", func() bool {
 				var ok bool
