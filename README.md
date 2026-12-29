@@ -6,12 +6,47 @@ low latency.
 An operating system gives a webcam to one program at a time. That program opens it with this
 library and goes on using its pictures, while others watch the same camera over the network.
 
+This project includes:
+
+- `server`: opens each camera once, gives its pictures to your program and serves them on as
+  many channels as you say: the camera's own JPEGs, untouched, or H.264 and H.265.
+- `client`: watches a channel, gives the newest picture and connects again on its own.
+- `cmd/camcast`: the server on its own, with a YAML file, for a computer where no other
+  program uses the camera.
+- `cmd/camwatch`: the client on its own, to measure pictures a second, delay and losses.
+
 It does not record, and has no sound, motion detection or web player. It is no general media
 server either: to take in streams, turn them into other protocols or record them, use
 [MediaMTX](https://github.com/bluenviron/mediamtx).
 
-**It is being built.** What is here is the library, its server and its client. The
-[issues](https://github.com/bstkhq/go-camcast/issues) say what comes next.
+## Try it without a camera
+
+It needs Go and FFmpeg, as [below](#install).
+
+```sh
+git clone https://github.com/bstkhq/go-camcast && cd go-camcast
+go run ./examples/server      # shares a test picture that moves, until Ctrl+C
+```
+
+Then watch it, from another terminal in the same directory. Any of these does:
+
+```sh
+ffplay rtsp://127.0.0.1:8554/room/live      # or VLC: Media, Open Network Stream
+go run ./cmd/camwatch rtsp://127.0.0.1:8554/room/live      # pictures a second and delay
+go run -C examples/viewer . rtsp://127.0.0.1:8554/room/original      # in a window
+```
+
+`camwatch` goes on until Ctrl+C, or for a day, and then says what was lost and the longest gap.
+
+- [`examples/server`](examples/server) is a program that uses the camera and shares it. Give
+  it a webcam with `-device /dev/video0`, or on Windows with the camera's name.
+- [`examples/viewer`](examples/viewer) shows a channel in a window, with
+  [Ebitengine](https://ebitengine.org), which on Linux needs a C compiler and
+  [some packages](https://ebitengine.org/en/documents/install.html). It is a module of its
+  own, so the library does not depend on Ebitengine.
+- [`cmd/camcast/camcast.yml`](cmd/camcast/camcast.yml) is the same for the server on its own:
+  `go run ./cmd/camcast cmd/camcast/camcast.yml`. Stop the example first, as both use the
+  same address.
 
 ## Install
 
@@ -45,7 +80,7 @@ defer cameras.Close()
 
 room := cameras.Camera("room")
 frame, ok := room.Latest()                  // the newest JPEG, if it is of the last second
-for frame := range room.Subscribe(ctx, 1) { // every JPEG, with the time it was captured
+for frame := range room.Subscribe(ctx, 1) { // each JPEG, or the newest if you are slow
 	// ...
 }
 ```
@@ -81,7 +116,7 @@ it as a connection begins; other cameras may take some seconds, or never do.
 
 ## Configuration
 
-`server.ReadConfig` reads the same from a YAML file:
+`cmd/camcast` reads it from a YAML file, and so does `server.ReadConfig`:
 
 ```yaml
 listen: "192.168.1.20:8554"
@@ -171,6 +206,7 @@ on its channel, because the packets of a picture leave spread.
 - In H.264 only an IDR picture is taken for a whole one. With a camera that seldom sends one, the
   client shows nothing until it comes, as a connection begins or after a loss.
 - The video is not encrypted. Use a private network.
+- It has been tried with VLC, ffplay and its own client, not yet with an NVR.
 - A viewer over UDP that vanishes without a goodbye gets pictures for 20 s more. Over TCP it
   is noticed at once, or after 10 s if it hangs.
 - A computer that stops for a moment sends the pictures that waited, and the delay comes back.
@@ -185,9 +221,10 @@ on its channel, because the packets of a picture leave spread.
 
 ```sh
 go test -race ./...
+go test -C examples/viewer ./...      # opens a window, and needs FFmpeg
 ```
 
-No camera is needed. Tests that need FFmpeg's libraries skip without them.
+No camera is needed. The library's tests that need FFmpeg skip without it.
 
 ## License
 
@@ -198,6 +235,7 @@ MIT, see [LICENSE](LICENSE). What it uses has licenses of its own:
 | [gortsplib](https://github.com/bluenviron/gortsplib), [mediacommon](https://github.com/bluenviron/mediacommon), [pion/rtp](https://github.com/pion/rtp) | MIT | In the program |
 | [go-ffmpeg-ffi](https://github.com/bstkhq/go-ffmpeg-ffi), [purego](https://github.com/ebitengine/purego) | Apache 2.0 | In the program |
 | [go-yaml](https://github.com/yaml/go-yaml) | MIT and Apache 2.0 | In the program |
+| [Ebitengine](https://github.com/hajimehoshi/ebiten) | Apache 2.0 | Only in the example `viewer` |
 | [FFmpeg](https://ffmpeg.org/legal.html) | LGPL 2.1 or later, or GPL if it is built with GPL parts | Not included: found when it runs |
 | x264, x265 | GPL 2 or later, or commercial | Only inside an FFmpeg that has them |
 
