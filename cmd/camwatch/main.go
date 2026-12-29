@@ -37,7 +37,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	transport, ok := transports[*by]
-	if !ok || flags.NArg() != 1 {
+	if !ok || *last <= 0 || flags.NArg() != 1 {
 		return errors.New("usage: camwatch [-transport tcp|udp|multicast] [-for 60s] rtsp://host:8554/camera/channel")
 	}
 	c, err := client.Open(flags.Arg(0), client.Options{Transport: transport})
@@ -47,14 +47,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(ctx, *last)
 	defer cancel()
-	seen := watch(ctx, c, out)
+	seen, err := watch(ctx, c, out)
+	if err != nil {
+		return err
+	}
 	_, err = fmt.Fprintf(out, "%+v\n%s", c.Stats(), seen.total())
 	return err
 }
 
 // watch looks for a new picture each millisecond, as a program that paints would, and
 // prints a line each second.
-func watch(ctx context.Context, c *client.Client, out io.Writer) *summary {
+func watch(ctx context.Context, c *client.Client, out io.Writer) (*summary, error) {
 	look, second := time.NewTicker(time.Millisecond), time.NewTicker(time.Second)
 	defer look.Stop()
 	defer second.Stop()
@@ -62,9 +65,11 @@ func watch(ctx context.Context, c *client.Client, out io.Writer) *summary {
 	for {
 		select {
 		case <-ctx.Done():
-			return &seen
+			return &seen, nil
 		case <-second.C:
-			_, _ = fmt.Fprintln(out, seen.second())
+			if _, err := fmt.Fprintln(out, seen.second()); err != nil {
+				return nil, err
+			}
 		case <-look.C:
 			if p, ok := c.Latest(); ok {
 				seen.add(p)

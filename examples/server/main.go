@@ -45,7 +45,8 @@ func run(ctx context.Context, device, listen, encoder string) error {
 	defer cameras.Close()
 	fmt.Printf("watch it at rtsp://%s/room/original or /room/live\n", listen)
 
-	// The program has every picture too, whoever watches. This one only counts them.
+	// The program has the pictures too, whoever watches. This one only counts them. One that
+	// takes longer than the camera misses those that it has no time for.
 	pictures, size := 0, 0
 	for frame := range cameras.Camera("room").Subscribe(ctx, 1) {
 		if pictures, size = pictures+1, size+len(frame.JPEG); pictures == 10*frame.FPS {

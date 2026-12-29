@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"os"
 	"strings"
@@ -9,10 +10,18 @@ import (
 	"time"
 
 	"github.com/bstkhq/go-camcast/client"
+	"github.com/bstkhq/go-camcast/internal/video"
 	"github.com/bstkhq/go-camcast/server"
 )
 
 func TestCamwatchMeasuresAChannel(t *testing.T) {
+	t.Parallel()
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -29,10 +38,7 @@ func TestCamwatchMeasuresAChannel(t *testing.T) {
 	defer s.Close()
 	var out bytes.Buffer
 	if err := run(t.Context(), []string{"-for", "3500ms", "rtsp://" + listen + "/room/original"}, &out); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal(err)
-		}
-		t.Skip("needs FFmpeg's libraries:", err)
+		t.Fatal(err)
 	}
 	for _, want := range []string{" pictures, delay ", "Connections:", "LostPackets:0", "longest gap ", "worst second "} {
 		if !strings.Contains(out.String(), want) {
@@ -42,9 +48,36 @@ func TestCamwatchMeasuresAChannel(t *testing.T) {
 }
 
 func TestCamwatchRefusesWhatItDoesNotKnow(t *testing.T) {
-	for _, args := range [][]string{nil, {"-transport", "pigeon", "rtsp://here/room/live"}, {"-for", "long", "rtsp://here/room/live"}, {"http://here"}} {
+	for _, args := range [][]string{nil, {"-transport", "pigeon", "rtsp://here/room/live"}, {"-for", "long", "rtsp://here/room/live"}, {"-for", "0s", "rtsp://here/room/live"}, {"-for", "-1s", "rtsp://here/room/live"}, {"http://here"}} {
 		if err := run(t.Context(), args, &bytes.Buffer{}); err == nil {
 			t.Errorf("camwatch %v was taken", args)
+		}
+	}
+}
+
+// full takes some writes and refuses the next one, as a disk does.
+type full struct{ left int }
+
+func (f *full) Write(p []byte) (int, error) {
+	if f.left--; f.left == -1 {
+		return 0, errors.New("no space left")
+	}
+	return len(p), nil
+}
+
+func TestCamwatchSaysThatItCouldNotWrite(t *testing.T) {
+	t.Parallel()
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
+	for writes := range 2 {
+		// With nobody at the address there are lines all the same.
+		err := run(t.Context(), []string{"-for", "1500ms", "rtsp://127.0.0.1:1/room/original"}, &full{left: writes})
+		if err == nil || !strings.Contains(err.Error(), "no space left") {
+			t.Errorf("after %d writes it says %v", writes, err)
 		}
 	}
 }

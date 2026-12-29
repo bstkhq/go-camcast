@@ -27,7 +27,7 @@ func run(address string) error {
 		return err
 	}
 	defer camera.Close()
-	ebiten.SetWindowTitle(address)
+	ebiten.SetWindowTitle("go-camcast") // The address may have a password.
 	ebiten.SetWindowSize(960, 540)
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	return ebiten.RunGame(&viewer{camera: camera})

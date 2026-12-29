@@ -28,13 +28,15 @@ git clone https://github.com/bstkhq/go-camcast && cd go-camcast
 go run ./examples/server      # shares a test picture that moves, until Ctrl+C
 ```
 
-Then watch it, from another terminal:
+Then watch it, from another terminal in the same directory. Any of these does:
 
 ```sh
 ffplay rtsp://127.0.0.1:8554/room/live      # or VLC: Media, Open Network Stream
 go run ./cmd/camwatch rtsp://127.0.0.1:8554/room/live      # pictures a second and delay
-cd examples/viewer && go run . rtsp://127.0.0.1:8554/room/original      # in a window
+go run -C examples/viewer . rtsp://127.0.0.1:8554/room/original      # in a window
 ```
+
+`camwatch` goes on until Ctrl+C, and then says what was lost and the longest gap.
 
 - [`examples/server`](examples/server) is a program that uses the camera and shares it. Give
   it a webcam with `-device /dev/video0`, or on Windows with the camera's name.
@@ -43,7 +45,8 @@ cd examples/viewer && go run . rtsp://127.0.0.1:8554/room/original      # in a w
   [some packages](https://ebitengine.org/en/documents/install.html). It is a module of its
   own, so the library does not depend on Ebitengine.
 - [`cmd/camcast/camcast.yml`](cmd/camcast/camcast.yml) is the same for the server on its own:
-  `go run ./cmd/camcast cmd/camcast/camcast.yml`.
+  `go run ./cmd/camcast cmd/camcast/camcast.yml`. Stop the example first, as both use the
+  same address.
 
 ## Install
 
@@ -77,7 +80,7 @@ defer cameras.Close()
 
 room := cameras.Camera("room")
 frame, ok := room.Latest()                  // the newest JPEG, if it is of the last second
-for frame := range room.Subscribe(ctx, 1) { // every JPEG, with the time it was captured
+for frame := range room.Subscribe(ctx, 1) { // each JPEG, or the newest if you are slow
 	// ...
 }
 ```
@@ -218,10 +221,10 @@ on its channel, because the packets of a picture leave spread.
 
 ```sh
 go test -race ./...
-cd examples/viewer && go test ./...      # opens a window
+go test -C examples/viewer ./...      # opens a window, and needs FFmpeg
 ```
 
-No camera is needed. Tests that need FFmpeg's libraries skip without them.
+No camera is needed. The library's tests that need FFmpeg skip without it.
 
 ## License
 
@@ -232,6 +235,7 @@ MIT, see [LICENSE](LICENSE). What it uses has licenses of its own:
 | [gortsplib](https://github.com/bluenviron/gortsplib), [mediacommon](https://github.com/bluenviron/mediacommon), [pion/rtp](https://github.com/pion/rtp) | MIT | In the program |
 | [go-ffmpeg-ffi](https://github.com/bstkhq/go-ffmpeg-ffi), [purego](https://github.com/ebitengine/purego) | Apache 2.0 | In the program |
 | [go-yaml](https://github.com/yaml/go-yaml) | MIT and Apache 2.0 | In the program |
+| [Ebitengine](https://github.com/hajimehoshi/ebiten) | Apache 2.0 | Only in the example `viewer` |
 | [FFmpeg](https://ffmpeg.org/legal.html) | LGPL 2.1 or later, or GPL if it is built with GPL parts | Not included: found when it runs |
 | x264, x265 | GPL 2 or later, or commercial | Only inside an FFmpeg that has them |
 
