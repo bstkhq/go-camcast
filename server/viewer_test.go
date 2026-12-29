@@ -87,7 +87,8 @@ func TestAViewerBeginsWithAWholePictureThatIsNotOld(t *testing.T) {
 	}
 }
 
-// rig is a compressed channel whose camera gives a picture when told to.
+// rig is a compressed channel whose camera gives a picture when told to. With the clock of
+// synctest the encoder takes no time.
 type rig struct {
 	*channel
 	out   *counter
@@ -135,30 +136,27 @@ func (r *rig) shoot(n int, done func() bool) bool {
 	return done()
 }
 
-func (r *rig) sends() bool {
-	r.out.mu.Lock()
-	defer r.out.mu.Unlock()
-	return len(r.out.packets) > 0
-}
+func (r *rig) sends() bool { return r.out.count() > 0 }
 
 func TestAnEncoderStartsAgainOnceForAViewerThatWaits(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	a := arrive(r.channel)
-	// The camera has nothing until long after the encoder starts again.
-	time.Sleep(2100 * time.Millisecond)
-	if !r.shoot(10, r.sends) {
-		t.Error("the viewer gets nothing once there are pictures")
-	}
-	select {
-	case <-a.turn:
-	default:
-		t.Error("its turn did not come")
-	}
-	r.stop()
-	if starts := strings.Count(r.log.String(), "msg=compressing "); starts != 2 {
-		t.Errorf("the encoder started %d times, want 2", starts)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t)
+		a := arrive(r.channel)
+		// The camera has nothing until long after the encoder starts again.
+		time.Sleep(2100 * time.Millisecond)
+		if !r.shoot(10, r.sends) {
+			t.Error("the viewer gets nothing once there are pictures")
+		}
+		select {
+		case <-a.turn:
+		default:
+			t.Error("its turn did not come")
+		}
+		r.stop()
+		if starts := strings.Count(r.log.String(), "msg=compressing "); starts != 2 {
+			t.Errorf("the encoder started %d times, want 2", starts)
+		}
+	})
 }
 
 func TestAnEncoderIsNotLateForAViewerThatHasBegun(t *testing.T) {
@@ -188,21 +186,22 @@ func TestAnEncoderIsNotLateForAViewerThatHasBegun(t *testing.T) {
 }
 
 func TestNothingIsCompressedOnceTheLastViewerLeaves(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	session := &gortsplib.ServerSession{}
-	v := newViewer("", "", gortsplib.ProtocolTCP, nil)
-	v.sit()
-	r.join(session, v)
-	if !r.shoot(100, r.sends) {
-		t.Fatal("the viewer gets nothing")
-	}
-	time.Sleep(100 * time.Millisecond)
-	r.leave(session, nil)
-	go r.shoot(5, func() bool { return false })
-	if n := r.out.during(300 * time.Millisecond); n > 0 {
-		t.Errorf("%d packets with nobody watching", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t)
+		session := &gortsplib.ServerSession{}
+		v := newViewer("", "", gortsplib.ProtocolTCP, nil)
+		v.sit()
+		r.join(session, v)
+		if !r.shoot(100, r.sends) {
+			t.Fatal("the viewer gets nothing")
+		}
+		time.Sleep(100 * time.Millisecond)
+		r.leave(session, nil)
+		go r.shoot(5, func() bool { return false })
+		if n := r.out.during(300 * time.Millisecond); n > 0 {
+			t.Errorf("%d packets with nobody watching", n)
+		}
+	})
 }
 
 // slow is a computer that takes a while from a viewer's turn until it is ready.
@@ -337,22 +336,23 @@ func TestOneLatePictureIsNotTakenForASlowComputer(t *testing.T) {
 }
 
 func TestAComputerIsAsSlowWithAnotherEncoder(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	a := arrive(r.channel)
-	// A whole picture each two seconds, more than a viewer waits for before the encoder starts
-	// again, and all of them late.
-	for range 40 {
-		r.camera.deliver(Frame{r.photo, time.Now().Add(-400 * time.Millisecond), 30})
-		time.Sleep(66 * time.Millisecond)
-	}
-	r.stop()
-	if a.began == 0 || a.began > 2*time.Second {
-		t.Errorf("began after %v, want the first picture of the second encoder", a.began)
-	}
-	if starts := strings.Count(r.log.String(), "msg=compressing "); starts != 2 {
-		t.Errorf("the encoder started %d times, want 2", starts)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t)
+		a := arrive(r.channel)
+		// A whole picture each two seconds, more than a viewer waits for before the encoder starts
+		// again, and all of them late.
+		for range 40 {
+			r.camera.deliver(Frame{r.photo, time.Now().Add(-400 * time.Millisecond), 30})
+			time.Sleep(66 * time.Millisecond)
+		}
+		r.stop()
+		if a.began == 0 || a.began > 2*time.Second {
+			t.Errorf("began after %v, want the first picture of the second encoder", a.began)
+		}
+		if starts := strings.Count(r.log.String(), "msg=compressing "); starts != 2 {
+			t.Errorf("the encoder started %d times, want 2", starts)
+		}
+	})
 }
 
 func TestAComputerIsNotSlowForWhatTheViewersBeforeSaw(t *testing.T) {
@@ -440,35 +440,20 @@ func TestAPictureIsNotOldWhenOneOfTwoViewersIsStuck(t *testing.T) {
 }
 
 func TestAnotherEncoderIsFoundWhenTheOneThatWorkedDoesNot(t *testing.T) {
-	if err := video.Load(); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t)
+		found := r.encoder
+		// As a graphics card that is busy when somebody comes.
+		r.encoder = "h264_gone"
+		told := r.media.Formats[0].(*format.H264)
+		told.SPS, told.PPS = []byte{0x67, 1}, []byte{0x68, 1}
+		arrive(r.channel)
+		if !r.shoot(66, func() bool { return r.out.count() >= 30 }) {
+			t.Errorf("%d packets in two seconds", r.out.count())
 		}
-		t.Skip("needs FFmpeg's libraries:", err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	log := slog.New(slog.DiscardHandler)
-	camera := newCamera(ctx, "room", Capture{"test:", Size{64, 48}, 30}, log)
-	c := newChannel("room/live", camera, Channel{Format: "h264", Size: Size{64, 48}, FPS: 30, Bitrate: defaultBitrate, Encoder: "cpu"}, log)
-	if err := c.prepare(); err != nil {
-		t.Fatal(err)
-	}
-	found := c.encoder
-	// As a graphics card that is busy when somebody comes.
-	c.encoder = "h264_gone"
-	told := c.media.Formats[0].(*format.H264)
-	told.SPS, told.PPS = []byte{0x67, 1}, []byte{0x68, 1}
-	out := &counter{}
-	var workers sync.WaitGroup
-	workers.Go(camera.run)
-	workers.Go(func() { c.run(ctx, out) })
-	arrive(c)
-	if n := out.during(2 * time.Second); n < 30 {
-		t.Errorf("%d packets in two seconds", n)
-	}
-	cancel()
-	workers.Wait()
-	if c.encoder != found || len(told.SPS) < 5 || len(told.PPS) < 3 || !out.told {
-		t.Errorf("encoder %q with the parameters %x and %x, and viewers told: %v", c.encoder, told.SPS, told.PPS, out.told)
-	}
+		r.stop()
+		if r.encoder != found || len(told.SPS) < 5 || len(told.PPS) < 3 || !r.out.told {
+			t.Errorf("encoder %q with the parameters %x and %x, and viewers told: %v", r.encoder, told.SPS, told.PPS, r.out.told)
+		}
+	})
 }

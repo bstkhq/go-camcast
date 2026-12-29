@@ -100,7 +100,20 @@ func (j *journal) count(words string) int {
 	return strings.Count(j.text.String(), words)
 }
 
+// serve shares cameras that already give pictures, as one may take seconds to open.
 func serve(t *testing.T, c server.Config) (*server.Server, *journal) {
+	t.Helper()
+	s, log := open(t, c)
+	for name := range c.Cameras {
+		wait(t, "picture of the camera", func() bool {
+			_, ok := s.Camera(name).Latest()
+			return ok
+		})
+	}
+	return s, log
+}
+
+func open(t *testing.T, c server.Config) (*server.Server, *journal) {
 	t.Helper()
 	log := &journal{}
 	s, err := server.Open(c, slog.New(slog.NewTextHandler(log, nil)))
@@ -390,9 +403,10 @@ func TestACameraThatComesLaterIsSeen(t *testing.T) {
 	if err := os.Rename(path, path+".away"); err != nil {
 		t.Fatal(err)
 	}
-	s, log := serve(t, c)
+	s, log := open(t, c)
 	p := watch(t, "rtsp://"+c.Listen+"/room/original", gortsplib.ProtocolTCP)
-	time.Sleep(1500 * time.Millisecond)
+	wait(t, "word of the camera", func() bool { return log.count("camera lost") > 0 })
+	time.Sleep(1500 * time.Millisecond) // It tries again meanwhile.
 	if _, ok := s.Camera("room").Latest(); ok || len(p.pictures) > 0 {
 		t.Error("a picture without a camera")
 	}

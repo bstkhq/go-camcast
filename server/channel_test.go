@@ -51,15 +51,17 @@ func (c *counter) WritePacketRTPWithNTP(_ *description.Media, packet *rtp.Packet
 
 func (c *counter) ReloadDesc() { c.told = true }
 
-// during is how many packets come in a while.
-func (c *counter) during(d time.Duration) int {
-	c.mu.Lock()
-	before := len(c.packets)
-	c.mu.Unlock()
-	time.Sleep(d)
+func (c *counter) count() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.packets) - before
+	return len(c.packets)
+}
+
+// during is how many packets come in a while.
+func (c *counter) during(d time.Duration) int {
+	before := c.count()
+	time.Sleep(d)
+	return c.count() - before
 }
 
 func TestAChannelStopsWithTheLastViewerAndGoesOnWithTheNext(t *testing.T) {

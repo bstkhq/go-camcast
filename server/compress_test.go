@@ -186,7 +186,7 @@ func TestACompressedChannelWithNoPicturesSaysSo(t *testing.T) {
 	room.Capture.Device = "file:" + t.TempDir() + "/none"
 	room.Channels["live"] = server.Channel{Format: "h264", Encoder: "cpu"}
 	c.Cameras["room"] = room
-	serve(t, c)
+	open(t, c)
 	url, err := base.ParseURL("rtsp://" + c.Listen + "/room/live")
 	if err != nil {
 		t.Fatal(err)

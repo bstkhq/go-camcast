@@ -28,6 +28,7 @@ import (
 	"github.com/pion/rtp"
 
 	"github.com/bstkhq/go-camcast/client"
+	"github.com/bstkhq/go-camcast/internal/video"
 	"github.com/bstkhq/go-camcast/server"
 )
 
@@ -82,24 +83,38 @@ func config(t *testing.T) server.Config {
 	}
 }
 
+func needFFmpeg(t *testing.T) {
+	t.Helper()
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
+}
+
+// serve opens a server whose camera gives pictures already.
 func serve(t *testing.T, c server.Config) *server.Server {
 	t.Helper()
+	needFFmpeg(t)
 	s, err := server.Open(c, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
+	wait(t, "picture of the camera", func() bool {
+		_, ok := s.Camera("room").Latest()
+		return ok
+	})
 	return s
 }
 
 func watch(t *testing.T, address string, transport client.Transport) *client.Client {
 	t.Helper()
+	needFFmpeg(t)
 	c, err := client.Open(address, client.Options{Transport: transport, Log: quiet})
 	if err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal(err)
-		}
-		t.Skipf("needs FFmpeg's libraries: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
 	return c
