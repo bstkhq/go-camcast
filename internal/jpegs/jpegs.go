@@ -91,16 +91,20 @@ func size(data []byte) (int, error) {
 	if !bytes.HasPrefix(data, Start) {
 		return 0, errors.New("not a JPEG")
 	}
+	var scan []byte
 	for rest := data[len(Start):]; ; {
 		segment, after, err := Next(rest)
 		if err != nil {
 			return 0, err
 		}
-		switch rest = after; segment[1] {
-		case EOI:
+		rest = after
+		switch marker := segment[1]; {
+		case marker == SOS:
+			scan, rest = Scan(rest)
+		case marker == SOI || marker == EOI && len(scan) == 0:
+			return 0, ErrBroken // Another JPEG starts, or this one has no picture.
+		case marker == EOI:
 			return len(data) - len(rest), nil
-		case SOS:
-			_, rest = Scan(rest)
 		}
 	}
 }

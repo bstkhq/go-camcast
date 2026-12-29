@@ -44,18 +44,24 @@ func TestSplitGivesEachJPEGWhole(t *testing.T) {
 
 func TestSplitRefusesWhatIsNotWhole(t *testing.T) {
 	whole := picture(t, 64)
+	scan := bytes.Index(whole, []byte{0xff, SOS})
 	for name, c := range map[string]struct {
 		last []byte
 		want string
 	}{
-		"text":            {[]byte("hello"), "picture 2: not a JPEG"},
-		"no end":          {whole[:len(whole)-2], "picture 2: JPEG cut"},
-		"half an end":     {whole[:len(whole)-1], "picture 2: JPEG cut"},
-		"half a segment":  {whole[:30], "picture 2: JPEG cut"},
-		"half a marker":   {whole[:3], "picture 2: JPEG cut"},
-		"half a length":   {whole[:5], "picture 2: JPEG cut"},
-		"length too low":  {append(whole[:4:4], 0, 1, 0, 0), "picture 2: JPEG cut"},
-		"no marker there": {append(whole[:2:2], 1, 2, 3, 4), "picture 2: JPEG cut"},
+		"text":                      {[]byte("hello"), "picture 2: not a JPEG"},
+		"cut before a good one":     {slices.Concat(whole[:len(whole)-20], whole), "picture 2: JPEG cut"},
+		"no end before a good one":  {slices.Concat(whole[:len(whole)-2], whole), "picture 2: JPEG cut"},
+		"no scan before a good one": {slices.Concat(whole[:scan], whole), "picture 2: JPEG cut"},
+		"no picture":                {[]byte{0xff, SOI, 0xff, EOI}, "picture 2: JPEG cut"},
+		"no pixels":                 {slices.Concat(whole[:scan+2+8], whole[len(whole)-2:]), "picture 2: JPEG cut"},
+		"no end":                    {whole[:len(whole)-2], "picture 2: JPEG cut"},
+		"half an end":               {whole[:len(whole)-1], "picture 2: JPEG cut"},
+		"half a segment":            {whole[:30], "picture 2: JPEG cut"},
+		"half a marker":             {whole[:3], "picture 2: JPEG cut"},
+		"half a length":             {whole[:5], "picture 2: JPEG cut"},
+		"length too low":            {append(whole[:4:4], 0, 1, 0, 0), "picture 2: JPEG cut"},
+		"no marker there":           {append(whole[:2:2], 1, 2, 3, 4), "picture 2: JPEG cut"},
 	} {
 		if _, err := Split(slices.Concat(whole, c.last)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: error %v, want %q", name, err, c.want)
