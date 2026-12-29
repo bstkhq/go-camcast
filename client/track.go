@@ -50,6 +50,7 @@ type unpack func(*rtp.Packet) ([][]byte, error)
 type gathered struct {
 	packets []*rtp.Packet
 	size    int
+	turn    turn // The client's as the first one came.
 	damaged bool // Some were lost.
 }
 
@@ -66,6 +67,7 @@ type arrived struct {
 	bad        int    // The pictures before it that were taken for parameters.
 	missing    bool   // Something was lost before it.
 	at         uint32 // Its timestamp.
+	turn       turn   // The client's as it began to come.
 }
 
 // lost says that packets are missing before the next one.
@@ -77,12 +79,15 @@ func (t *track) lost() {
 	}
 }
 
-// add takes a packet and gives the pictures that end with it, in order: the one before it, if
-// no packet was marked as its last, and its own.
-func (t *track) add(p *rtp.Packet) []arrived {
+// add takes a packet, with the client's turn as it came, and gives the pictures that end with
+// it, in order: the one before it, if no packet was marked as its last, and its own.
+func (t *track) add(p *rtp.Packet, now turn) []arrived {
 	var out []arrived
 	if len(t.open.packets) > 0 && t.open.packets[0].Timestamp != p.Timestamp {
 		out = t.end(out)
+	}
+	if len(t.open.packets) == 0 {
+		t.open.turn = now
 	}
 	if t.open.size += len(p.Payload); t.open.size+size(t.between.units) > largest {
 		t.open.damaged, t.open.packets = true, nil
@@ -98,7 +103,7 @@ func (t *track) add(p *rtp.Packet) []arrived {
 func (t *track) end(out []arrived) []arrived {
 	open, before, missing := t.open, t.between, t.missing
 	t.open, t.between, t.missing = gathered{}, between{parameters: t.parameters}, false
-	picture := arrived{missing: missing, at: open.packets[0].Timestamp}
+	picture := arrived{missing: missing, at: open.packets[0].Timestamp, turn: open.turn}
 	units, err := t.read(open)
 	if err != nil {
 		return t.broken(out, picture, before)

@@ -189,6 +189,153 @@ func TestClientComesBackWhenTheServerDoes(t *testing.T) {
 	}
 }
 
+// resting waits until so many more pictures have come during a rest, and checks that the
+// client gives none.
+func resting(t *testing.T, c *client.Client, more uint64) {
+	t.Helper()
+	before := c.Stats()
+	wait(t, "pictures during the rest", func() bool {
+		if _, ok := c.Latest(); ok {
+			t.Fatal("a picture is given during a rest")
+		}
+		return c.Stats().Rested >= before.Rested+more
+	})
+	if after := c.Stats(); after.Pictures != before.Pictures {
+		t.Errorf("%d pictures were given during the rest", after.Pictures-before.Pictures)
+	}
+}
+
+func TestClientRestsAndGoesOn(t *testing.T) {
+	t.Parallel()
+	served := config(t)
+	serve(t, served)
+	for _, channel := range []string{"original", "h264", "h265"} {
+		t.Run(channel, func(t *testing.T) {
+			t.Parallel()
+			watcher := watch(t, "rtsp://"+served.Listen+"/room/"+channel, client.TCP)
+			watcher.Rest(true) // Before the first picture.
+			resting(t, watcher, 3)
+			for range 3 {
+				began := time.Now()
+				watcher.Rest(false)
+				wait(t, "a picture after the rest", func() bool {
+					p, ok := watcher.Latest()
+					if ok && p.Ready.Before(began) {
+						t.Fatal("the picture is from before")
+					}
+					return ok
+				})
+				watcher.Rest(true)
+				resting(t, watcher, 3)
+			}
+			if stats := watcher.Stats(); stats.Connections != 1 || stats.Skipped > 0 || stats.LostPackets > 0 {
+				t.Errorf("%+v, want one connection and nothing lost or skipped", stats)
+			}
+		})
+	}
+}
+
+func TestARestEndsWithNoPictureThatIsDamaged(t *testing.T) {
+	t.Parallel()
+	for _, file := range []string{"h264", "h265"} {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+			address, camera := serveOther(t, file)
+			watcher := watch(t, address, client.TCP)
+			wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
+			camera.send(t, untouched)
+			var goroutines sync.WaitGroup
+			ctx, cancel := context.WithCancel(t.Context())
+			for i := range 2 {
+				goroutines.Go(func() {
+					for on := true; ctx.Err() == nil; on = !on {
+						watcher.Rest(on)
+						time.Sleep(time.Duration(30+20*i) * time.Millisecond)
+					}
+				})
+			}
+			var last uint64
+			wait(t, "thirty pictures", func() bool {
+				if p, ok := watcher.Latest(); ok && p.Number != last {
+					last = p.Number
+					if !shaded(p.Image) {
+						t.Fatalf("picture %d has colour %v, which was not sent", p.Number, p.Image.RGBAAt(160, 90))
+					}
+				}
+				return last > 0 && watcher.Stats().Pictures >= 30
+			})
+			cancel()
+			goroutines.Wait()
+			if stats := watcher.Stats(); stats.Rested == 0 || stats.Skipped > 0 || stats.LostPackets > 0 {
+				t.Errorf("%+v, want some rested and none skipped", stats)
+			}
+		})
+	}
+}
+
+// A picture takes its time to come: until the next one, if none of its packets is marked as its
+// last, and in the decoder, if they come out of order. This rest is shorter.
+func TestAPictureThatCameBeforeARestEndedIsNotGivenAfterIt(t *testing.T) {
+	t.Parallel()
+	const settle = 200 * time.Millisecond // For the pictures sent to get as far as they can.
+	for name, c := range map[string]struct {
+		file        string
+		from, until int // The rest is from before one picture until before another.
+		sent        int
+		rested      uint64
+	}{
+		"on its way, before":     {"h264", 2, 2, 4, 1},
+		"on its way, during":     {"h264", 1, 2, 4, 2},
+		"in the decoder, before": {"reordered.h264", 3, 3, 7, 1},
+		"in the decoder, during": {"reordered.h264", 0, 3, 7, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			address, camera := serveOther(t, c.file)
+			watcher := watch(t, address, client.TCP)
+			wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
+			camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+				if i == c.from {
+					time.Sleep(settle)
+					watcher.Rest(true)
+				}
+				if i == c.until {
+					if c.until > c.from {
+						time.Sleep(settle)
+					}
+					watcher.Rest(false)
+				}
+				if i >= c.sent {
+					return nil
+				}
+				packets[len(packets)-1].Marker = c.file != "h264"
+				return packets
+			})
+			wait(t, "another connection", func() bool { return watcher.Stats().Connections == 2 })
+			// The last one is skipped: it never ended, or never came out of the decoder.
+			want := client.Stats{Connections: 2, Pictures: uint64(c.sent) - c.rested - 1, Rested: c.rested, Skipped: 1}
+			if stats := watcher.Stats(); stats != want {
+				t.Errorf("%+v, want %+v", stats, want)
+			}
+		})
+	}
+}
+
+func TestClientGoesOnRestingAfterAnotherConnection(t *testing.T) {
+	t.Parallel()
+	c := config(t)
+	first := serve(t, c)
+	watcher := watch(t, "rtsp://"+c.Listen+"/room/original", client.TCP)
+	watcher.Rest(true)
+	resting(t, watcher, 3)
+	first.Close()
+	serve(t, c)
+	wait(t, "another connection", func() bool { return watcher.Stats().Connections >= 2 })
+	resting(t, watcher, 3)
+	watcher.Rest(false)
+	wait(t, "a picture after the rest", func() bool { _, ok := watcher.Latest(); return ok })
+}
+
 func TestOpenRefusesWhatIsNoChannel(t *testing.T) {
 	for address, options := range map[string]client.Options{
 		"http://here/room/live":       {},

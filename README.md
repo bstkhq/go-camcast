@@ -112,6 +112,18 @@ again on its own. `Picture.Captured` is when the server's computer had the pictu
 clock. It is zero until the server says what time that clock has. This library's server says
 it as a connection begins; other cameras may take some seconds, or never do.
 
+A program that does not show the camera for a while can let the client rest:
+
+```go
+camera.Rest(true)  // it gives no picture, and stays connected
+camera.Rest(false) // it gives the next one that comes
+```
+
+On a JPEG channel this saves the work of decoding. In H.264 and H.265 it saves nothing: each
+picture needs those before it, so the client goes on decoding them, and the first one after a
+rest is whole. `Stats.Rested` counts the pictures not given, apart from the lost and the
+skipped.
+
 `Options.Transport` is TCP unless said. UDP drops a picture for each packet lost.
 
 ## Configuration

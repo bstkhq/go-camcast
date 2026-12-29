@@ -137,6 +137,14 @@ func (d *Decoder) Flush() {
 	clear(d.held)
 }
 
+// Forget has the good pictures that have not come out never do so, and returns how many. Those
+// that go in later may still need them.
+func (d *Decoder) Forget() (pictures int) {
+	pictures = len(d.held)
+	clear(d.held)
+	return pictures
+}
+
 // Dropped returns how many good pictures went in and will never come out, since it was asked
 // the last time.
 func (d *Decoder) Dropped() (pictures int) {
