@@ -262,7 +262,8 @@ func (o *other) read(t *testing.T, codec string) format.Format {
 
 // send sends pictures without end, at 50 a second. Change may do anything to the packets of
 // each one, or return none of them.
-func (o *other) send(t *testing.T, change func(i int, packets []*rtp.Packet) []*rtp.Packet) {
+// It returns when the first one was captured.
+func (o *other) send(t *testing.T, change func(i int, packets []*rtp.Packet) []*rtp.Packet) time.Time {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	t.Cleanup(func() { cancel(); <-done })
@@ -283,6 +284,7 @@ func (o *other) send(t *testing.T, change func(i int, packets []*rtp.Packet) []*
 			time.Sleep(20 * time.Millisecond)
 		}
 	}()
+	return start
 }
 
 func untouched(_ int, packets []*rtp.Packet) []*rtp.Packet { return packets }
@@ -387,17 +389,12 @@ func TestAPictureHasItsOwnTimeWhenTheNextOneEndsIt(t *testing.T) {
 	t.Parallel()
 	address, camera := serveOther(t, "h264")
 	watcher := watch(t, address, client.TCP)
-	start := make(chan time.Time, 1)
-	camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
-		if i == 0 {
-			start <- time.Now()
-		}
+	began := camera.send(t, func(_ int, packets []*rtp.Packet) []*rtp.Packet {
 		for _, p := range packets {
 			p.Marker = false
 		}
 		return packets
 	})
-	began := <-start
 	for range 20 {
 		var p client.Picture
 		wait(t, "picture with its time", func() bool {

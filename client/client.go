@@ -193,21 +193,21 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	pictures := newQueue(t.codec)
 	conn.OnPacketsLost = func(lost uint64) {
 		c.count(func(s *Stats) { s.LostPackets += lost })
-		pictures.broken()
 		t.lost()
 	}
 	conn.OnPacketRTP(media, t.format, func(packet *rtp.Packet) {
-		picture, err := t.unpack(packet)
-		if err != nil {
-			pictures.broken()
-			c.skip(1)
+		for _, picture := range t.add(packet) {
+			if picture.missing || picture.data == nil {
+				pictures.broken()
+			}
+			if picture.data == nil {
+				c.skip(1)
+				continue
+			}
+			// It may be the picture before this packet's.
+			captured, _ := conn.PacketNTP(media, &rtp.Packet{Header: rtp.Header{PayloadType: packet.PayloadType, Timestamp: picture.at}})
+			c.skip(pictures.push(compressed{picture.data, picture.whole, captured}))
 		}
-		if picture == nil {
-			return
-		}
-		// The picture may be the one before this packet's.
-		captured, _ := conn.PacketNTP(media, &rtp.Packet{Header: rtp.Header{PayloadType: packet.PayloadType, Timestamp: picture.at}})
-		c.skip(pictures.push(compressed{picture.data, picture.whole, captured}))
 	})
 	if _, err := conn.Play(nil); err != nil {
 		return err

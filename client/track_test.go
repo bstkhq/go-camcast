@@ -1,6 +1,12 @@
 package client
 
 import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
 	"testing"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
@@ -20,57 +26,101 @@ var slices265 = [][][]byte{
 	{{0x26, 1, 0x88}, {0x26, 1, 0x48}, {0x26, 1, 0x28}},
 }
 
-func TestAPictureThatLostAPacketIsNeverWhole(t *testing.T) {
+func track264(t *testing.T) *track {
+	t.Helper()
+	track, err := h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return track
+}
+
+func track265(t *testing.T) *track {
+	t.Helper()
+	track, err := h265Track(&format.H265{PayloadTyp: 96})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return track
+}
+
+// packed puts each slice in a packet of its own.
+func packed(pictures [][][]byte, marks bool) []*rtp.Packet {
+	var out []*rtp.Packet
+	for i, slices := range pictures {
+		for j, slice := range slices {
+			out = append(out, packet(i, marks && j == len(slices)-1, slice))
+		}
+	}
+	return out
+}
+
+func packet(picture int, last bool, payload []byte) *rtp.Packet {
+	return &rtp.Packet{Header: rtp.Header{Timestamp: uint32(3000 * picture), Marker: last}, Payload: payload}
+}
+
+// see is what a viewer sees of the pictures that come: whole ones and those that need them.
+func see(pictures []arrived, q *queue) []uint32 {
+	var out []uint32
+	for _, p := range pictures {
+		if p.missing || p.data == nil {
+			q.broken()
+		}
+		if p.data == nil || q.push(compressed{data: p.data, whole: p.whole}) > 0 {
+			continue
+		}
+		q.pop()
+		out = append(out, p.at/3000)
+	}
+	return out
+}
+
+func TestAPictureThatLostAPacketIsNotSeenNorThoseThatNeedIt(t *testing.T) {
 	for name, c := range map[string]struct {
-		track    func() (*track, error)
-		pictures [][][]byte
-	}{
-		"h264": {func() (*track, error) { return h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1}) }, slices264},
-		"h265": {func() (*track, error) { return h265Track(&format.H265{PayloadTyp: 96}) }, slices265},
-	} {
-		packets := packed(c.pictures)
-		// With no packet lost, and then without each one.
-		for missing := -1; missing < len(packets); missing++ {
-			track, err := c.track()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got []bool
-			for i, p := range packets {
-				if i == missing {
-					track.lost()
-					continue
+		track  func(*testing.T) *track
+		slices [][][]byte
+	}{"h264": {track264, slices264}, "h265": {track265, slices265}} {
+		for _, marks := range []bool{true, false} {
+			packets := packed(c.slices, marks)
+			// With no packet lost, and then without each one.
+			for missing := -1; missing < len(packets); missing++ {
+				track, q := c.track(t), newQueue(c.track(t).codec)
+				var got []uint32
+				for i, p := range packets {
+					if i == missing {
+						track.lost()
+						continue
+					}
+					got = append(got, see(track.add(p), q)...)
 				}
-				if picture, err := track.unpack(p); err != nil {
-					t.Fatal(err)
-				} else if picture != nil {
-					got = append(got, picture.whole)
+				// The start of another picture ends one without marks, or without its last packet.
+				got = append(got, see(track.add(packet(3, false, c.slices[1][0])), q)...)
+				want := []string{"[2]", "[0 2]", "[0 1]", "[0 1 2]"}[(missing+12)/3%4]
+				if !marks && missing == 3 {
+					want = "[2]" // For all it is known, the packet was the end of the one before.
+				} else if !marks && missing == 6 {
+					want = "[0]"
 				}
-			}
-			// The start of another picture ends one that lost its last packet.
-			if picture, _ := track.unpack(&rtp.Packet{Header: rtp.Header{Timestamp: 9000, Marker: true}, Payload: c.pictures[1][0]}); picture != nil {
-				got = append(got, picture.whole)
-			}
-			whole := []bool{missing/3 != 0 || missing < 0, false, missing/3 != 2 || missing < 0}
-			for i, want := range whole {
-				if got[i] != want {
-					t.Errorf("%s without packet %d: picture %d is whole: %v", name, missing, i, got[i])
+				if fmt.Sprint(got) != want {
+					t.Errorf("%s, marks %v, without packet %d: sees %v, want %s", name, marks, missing, got, want)
 				}
 			}
 		}
 	}
 }
 
-func TestAPictureThatCannotBeReadIsSaidOnce(t *testing.T) {
+func TestAWholePictureDoesNotWaitAfterALoss(t *testing.T) {
+	track, q := track264(t), newQueue("h264")
+	see(track.add(packet(0, true, slices264[0][0])), q)
+	see(track.add(packet(1, false, slices264[1][0])), q)
+	track.lost()
+	if got := see(track.add(packet(2, true, slices264[0][0])), q); fmt.Sprint(got) != "[2]" {
+		t.Errorf("sees %v with the packet of a whole picture, want that one", got)
+	}
+}
+
+func TestAPictureThatCannotBeReadIsSaidOnceAndInItsPlace(t *testing.T) {
 	jpeg, err := jpegTrack(&format.MJPEG{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h264, err := h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h265, err := h265Track(&format.H265{PayloadTyp: 96})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,35 +130,124 @@ func TestAPictureThatCannotBeReadIsSaidOnce(t *testing.T) {
 		good  []byte // A slice that would make a picture on its own.
 	}{
 		"jpeg": {jpeg, []byte{1, 2, 3}, []byte{1, 2, 3}},
-		"h264": {h264, []byte{0x18, 0, 9, 1}, slices264[0][0]},
-		"h265": {h265, []byte{0x60, 1, 0, 9, 1}, slices265[0][0]},
+		"h264": {track264(t), []byte{0x18, 0, 9, 1}, slices264[0][0]},
+		"h265": {track265(t), []byte{0x60, 1, 0, 9, 1}, slices265[0][0]},
 	} {
-		said := 0
+		var got []arrived
 		for i, payload := range [][]byte{c.bad, c.bad, c.good} {
-			picture, err := c.track.unpack(&rtp.Packet{Header: rtp.Header{Timestamp: 3000, Marker: i > 0}, Payload: payload})
-			if picture != nil {
-				t.Errorf("%s: packet %d gave a picture", name, i)
-			}
-			if err != nil {
-				said++
-			}
+			got = append(got, c.track.add(packet(1, i == 2, payload))...)
 		}
-		if said != 1 {
-			t.Errorf("%s: a picture that cannot be read was said %d times", name, said)
+		if len(got) != 1 || got[0].data != nil {
+			t.Errorf("%s: %+v, want one broken picture", name, got)
 		}
+	}
+
+	// A picture without a mark is known to end only after the next one, which is broken.
+	track, q := track264(t), newQueue("h264")
+	var got []uint32
+	for i, payload := range [][]byte{slices264[0][0], {0x18, 0, 9, 1}, slices264[1][0], slices264[1][0]} {
+		got = append(got, see(track.add(packet(i, false, payload)), q)...)
+	}
+	if fmt.Sprint(got) != "[0]" {
+		t.Errorf("sees %v, want only the one before the broken one", got)
 	}
 }
 
-// packed puts each slice in a packet of its own.
-func packed(pictures [][][]byte) []*rtp.Packet {
-	var out []*rtp.Packet
-	for i, slices := range pictures {
-		for j, slice := range slices {
-			out = append(out, &rtp.Packet{
-				Header:  rtp.Header{Timestamp: uint32(3000 * i), Marker: j == len(slices)-1},
-				Payload: slice,
-			})
+func TestATimestampThatComesBackIsAnotherPicture(t *testing.T) {
+	track, q := track264(t), newQueue("h264")
+	see(track.add(packet(0, true, []byte{0x18, 0, 9, 1})), q)
+	see(track.add(packet(1, true, slices264[0][0])), q)
+	if got := see(track.add(packet(0, true, slices264[0][0])), q); len(got) != 1 {
+		t.Error("a good picture is refused for the timestamp of a broken one")
+	}
+}
+
+func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
+	track := track264(t)
+	parameters, comment := []byte{0x67, 1}, []byte{0x06, 5}
+	if got := append(track.add(packet(0, true, parameters)), track.add(packet(0, true, comment))...); len(got) > 0 {
+		t.Fatalf("%+v of no picture", got)
+	}
+	got := track.add(packet(1, true, slices264[0][0]))
+	if len(got) != 1 || !got[0].whole || !bytes.Contains(got[0].data, parameters) || !bytes.Contains(got[0].data, comment) {
+		t.Errorf("%+v, want a whole picture with what came before it", got)
+	}
+}
+
+func TestAnEndlessPictureIsBroken(t *testing.T) {
+	track, piece := track264(t), make([]byte, 1<<20)
+	piece[0] = 0x41
+	for range 40 {
+		if got := track.add(packet(0, false, piece)); len(got) > 0 {
+			t.Fatalf("%d pictures of one without end", len(got))
+		}
+		if n := len(track.open.packets); n > 17 {
+			t.Fatalf("%d packets of 1 MB are kept", n)
 		}
 	}
-	return out
+	if got := track.add(packet(1, true, slices264[0][0])); len(got) != 2 || got[0].data != nil || got[1].data == nil {
+		t.Errorf("%d pictures, want a broken one and a good one", len(got))
+	}
+}
+
+// flat is the packets of a JPEG of one shade.
+func flat(t *testing.T, picture int, shade uint8) []*rtp.Packet {
+	t.Helper()
+	m := image.NewRGBA(image.Rect(0, 0, 800, 600))
+	draw.Draw(m, m.Rect, image.NewUniform(color.Gray{shade}), image.Point{}, draw.Src)
+	var data bytes.Buffer
+	if err := jpeg.Encode(&data, m, nil); err != nil {
+		t.Fatal(err)
+	}
+	encoder, err := (&format.MJPEG{}).CreateEncoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	packets, err := encoder.Encode(data.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packets) < 4 {
+		t.Fatalf("a JPEG of %d packets, want some more", len(packets))
+	}
+	for _, p := range packets {
+		p.Timestamp = uint32(3000 * picture)
+	}
+	return packets
+}
+
+func TestTwoJPEGsAreNeverMixed(t *testing.T) {
+	one, two := flat(t, 0, 40), flat(t, 1, 216)
+	for name, c := range map[string]struct {
+		packets []*rtp.Packet // Nil where one was lost.
+		broken  int
+		seen    string
+	}{
+		"the end of one and the start of the other": {append(append([]*rtp.Packet{one[0]}, nil), two[1:]...), 2, "[]"},
+		"the end of one": {append(append(append([]*rtp.Packet{}, one[:len(one)-1]...), nil), two...), 1, "[1]"},
+		"none":           {append(append([]*rtp.Packet{}, one...), two...), 0, "[0 1]"},
+	} {
+		track, err := jpegTrack(&format.MJPEG{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, broken := newQueue(track.codec), 0
+		var got []uint32
+		for _, p := range c.packets {
+			if p == nil {
+				track.lost()
+				continue
+			}
+			pictures := track.add(p)
+			for _, a := range pictures {
+				if a.data == nil {
+					broken++
+				}
+			}
+			got = append(got, see(pictures, q)...)
+		}
+		if broken != c.broken || fmt.Sprint(got) != c.seen {
+			t.Errorf("without %s: %d broken and sees %v, want %d and %s", name, broken, got, c.broken, c.seen)
+		}
+	}
 }
