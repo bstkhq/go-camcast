@@ -60,6 +60,7 @@ type arrived struct {
 	// with one that is not.
 	parameters known
 	whole      bool   // It needs no other picture.
+	leads      bool   // It may need others from before the last whole one.
 	names      known  // The parameters that a whole one says it needs.
 	doubts     doubts // For the reader of a whole one to tell.
 	bad        int    // The pictures before it that were taken for parameters.
@@ -129,7 +130,7 @@ func (t *track) sort(out []arrived, picture arrived, before between, units [][]b
 	if !t.syntax.intact(units[first:]) {
 		return t.broken(out, picture, before)
 	}
-	picture.whole = t.syntax.is(units[first], t.syntax.whole)
+	picture.whole, picture.leads = t.syntax.is(units[first], t.syntax.whole), t.syntax.is(units[first], t.syntax.leads)
 	if !picture.whole && len(before.doubts) > 0 {
 		picture.bad, before = before.doubts.total(), between{parameters: t.parameters}
 	}

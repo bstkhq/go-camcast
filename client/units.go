@@ -24,6 +24,9 @@ type syntax struct {
 	names func(slice []byte) (kind byte, id uint32)
 	// The first and the last kind of the parts of a picture, and of those that need no other.
 	slice, whole [2]byte
+	// leads are the kinds of those that come after a whole one, are seen before it and may need
+	// others from before it. H.264 has none after the whole ones that it has here.
+	leads [2]byte
 	// parameters read each kind of them.
 	parameters map[byte]func(unit []byte) (parameters, bool)
 	// before and after check the rest of what may come before a picture and after its first
@@ -172,7 +175,7 @@ var syntax264 = syntax{
 var syntax265 = syntax{
 	kind: func(unit []byte) byte { return unit[0] >> 1 }, head: 2, part: 49,
 	alike: alike265, names: names265,
-	slice: [2]byte{0, 31}, whole: [2]byte{16, 21},
+	slice: [2]byte{0, 31}, whole: [2]byte{16, 21}, leads: [2]byte{8, 9},
 	parameters: map[byte]func([]byte) (parameters, bool){32: video265, 33: sequence265, 34: picture265},
 	before:     checks{35 << 1: delimiter, 36 << 1: nothing, 37 << 1: nothing, 38 << 1: filling, 39 << 1: comments, 40 << 1: comments},
 	after:      checks{36 << 1: nothing, 37 << 1: nothing, 38 << 1: filling, 39 << 1: comments, 40 << 1: comments},

@@ -95,6 +95,58 @@ func TestQueueOfJPEGKeepsOnlyTheNewest(t *testing.T) {
 	}
 }
 
+func TestQueueSkipsWhatNeedsPicturesFromBeforeAWholeOne(t *testing.T) {
+	whole := func(name string) compressed {
+		return compressed{arrived: arrived{data: []byte(name), whole: true}}
+	}
+	leads := func(name string) compressed {
+		return compressed{arrived: arrived{data: []byte(name), leads: true}}
+	}
+	other := func(name string) compressed { return compressed{arrived: arrived{data: []byte(name)}} }
+	push := func(q *queue, pictures ...compressed) (skipped int) {
+		for _, p := range pictures {
+			skipped += q.push(p)
+		}
+		return skipped
+	}
+	for name, c := range map[string]struct {
+		do      func(q *queue) (skipped int)
+		skipped int
+		left    string
+	}{
+		"nothing lost": {func(q *queue) int { return push(q, whole("B"), leads("c"), other("d")) }, 0, "ABcd"},
+		"one lost": {func(q *queue) int {
+			q.broken()
+			return push(q, whole("B"), leads("c"), leads("d"), other("e"), whole("F"), leads("g"))
+		}, 2, "ABeFg"},
+		"no room": {func(q *queue) int {
+			q.room = 2
+			return push(q, other("b"), whole("C"), leads("d"), other("e"))
+		}, 3, "Ce"},
+		"one spoiled that waits": {func(q *queue) int {
+			push(q, other("b"), whole("C"), leads("d"), other("e"), whole("F"), leads("g"))
+			q.pop()
+			return q.spoiled() + push(q, leads("h"))
+		}, 2, "CeFgh"},
+		"one spoiled and the rest to come": {func(q *queue) int {
+			push(q, other("b"), whole("C"))
+			q.pop()
+			return q.spoiled() + push(q, leads("d"), other("e"))
+		}, 2, "Ce"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := newQueue(video.H265)
+			q.push(whole("A"))
+			if skipped := c.do(q); skipped != c.skipped {
+				t.Errorf("%d skipped, want %d", skipped, c.skipped)
+			}
+			if left := names(q); left != c.left {
+				t.Errorf("gave %q, want %q", left, c.left)
+			}
+		})
+	}
+}
+
 func TestQueueSkipsWhatNeedsASpoiledPicture(t *testing.T) {
 	q := newQueue(video.H264)
 	q.push(compressed{arrived: arrived{data: []byte("A"), whole: true}})

@@ -121,6 +121,8 @@ each viewer at 1080p30.
   network loses is noticed.
 - A camera that sends its pictures out of order (B-frames, as some IP cameras do) makes the
   client wait for one or two more before it has each. This library's server never does.
+- In H.264 only an IDR picture is taken for a whole one. With a camera that seldom sends one, the
+  client shows nothing until it comes, as a connection begins or after a loss.
 - The video is not encrypted. Use a private network.
 - A viewer over UDP that vanishes without a goodbye gets pictures for 20 s more. Over TCP it
   is noticed at once, or after 10 s if it hangs.

@@ -24,12 +24,26 @@ type queue struct {
 
 	mu      sync.Mutex
 	waiting []compressed
-	lost    bool
+	gap     gap
 	doubts  doubts // Those of the whole pictures that were dropped.
 }
 
+// gap is what the pictures to come cannot count on.
+type gap struct {
+	lost bool // One is missing since the last whole one.
+	torn bool // One was missing before the last whole one.
+}
+
+// hides reports whether the next picture needs one that is missing.
+func (g *gap) hides(p compressed) bool {
+	if p.whole {
+		g.torn, g.lost = g.lost, false
+	}
+	return g.lost || g.torn && p.leads
+}
+
 func newQueue(codec video.Codec) *queue {
-	q := &queue{room: 30, lost: true, came: make(chan struct{}, 1), ready: make(chan struct{}, 1)}
+	q := &queue{room: 30, gap: gap{lost: true}, came: make(chan struct{}, 1), ready: make(chan struct{}, 1)}
 	if codec == video.JPEG {
 		q.room = 1
 	}
@@ -59,7 +73,7 @@ func (q *queue) add(p arrived, captured time.Time) (skipped int) {
 func (q *queue) push(p compressed) (skipped int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.lost && !p.whole {
+	if q.gap.hides(p) {
 		return 1
 	}
 	if len(q.waiting) >= q.room {
@@ -70,15 +84,15 @@ func (q *queue) push(p compressed) (skipped int) {
 		clear(q.waiting) // The room goes on, and must not keep them.
 		q.waiting = q.waiting[:0]
 		if !p.whole {
-			q.lost = true
+			q.gap.lost = true
 			return skipped + 1
 		}
+		q.gap.torn = true
 	}
 	if p.whole {
 		skipped += q.doubts.add(p.doubts...)
 		p.doubts, q.doubts = q.doubts, nil
 	}
-	q.lost = false
 	q.waiting = append(q.waiting, p)
 	signal(q.ready)
 	return skipped
@@ -88,7 +102,7 @@ func (q *queue) push(p compressed) (skipped int) {
 func (q *queue) broken() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.lost = true
+	q.gap.lost = true
 }
 
 // spoiled says that the last picture taken could not be painted. Those that wait and need it
@@ -96,12 +110,10 @@ func (q *queue) broken() {
 func (q *queue) spoiled() (skipped int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	next := slices.IndexFunc(q.waiting, func(p compressed) bool { return p.whole })
-	if next < 0 {
-		next, q.lost = len(q.waiting), true
-	}
-	q.waiting = slices.Delete(q.waiting, 0, next)
-	return next
+	waited, spoiled := len(q.waiting), gap{lost: true}
+	q.waiting = slices.DeleteFunc(q.waiting, spoiled.hides)
+	q.gap.lost, q.gap.torn = q.gap.lost || spoiled.lost, q.gap.torn || spoiled.torn
+	return waited - len(q.waiting)
 }
 
 // left is how many pictures still wait.

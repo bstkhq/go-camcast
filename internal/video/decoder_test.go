@@ -290,7 +290,7 @@ func TestADecoderForgetsWhatNeverComesOut(t *testing.T) {
 }
 
 func TestEachPictureComesOutFailsOrIsDropped(t *testing.T) {
-	for file, codec := range map[string]Codec{"shades.h264": H264, "shades.h265": H265, "reordered.h264": H264, "reordered.h265": H265} {
+	for file, codec := range map[string]Codec{"shades.h264": H264, "shades.h265": H265, "reordered.h264": H264, "reordered.h265": H265, "open.h265": H265} {
 		t.Run(file, func(t *testing.T) {
 			pictures(t, codec) // Skips without FFmpeg.
 			all := split(t, file, codec)

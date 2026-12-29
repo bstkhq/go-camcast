@@ -206,14 +206,14 @@ func (o *other) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error
 }
 
 // serveOther serves a format of video, h264 or h265, or sound alone.
-func serveOther(t *testing.T, codec string) (address string, camera *other) {
+func serveOther(t *testing.T, file string) (address string, camera *other) {
 	t.Helper()
 	camera = &other{}
 	var video format.Format = &format.Opus{PayloadTyp: 96, ChannelCount: 2}
 	kind := description.MediaTypeAudio
-	if codec != "sound" {
+	if file != "sound" {
 		kind = description.MediaTypeVideo
-		video = camera.read(t, codec)
+		video = camera.read(t, file)
 	}
 	camera.media = &description.Media{Type: kind, Formats: []format.Format{video}}
 	host, port := place()
@@ -232,9 +232,14 @@ func serveOther(t *testing.T, codec string) (address string, camera *other) {
 }
 
 // read takes the pictures of a file apart. Their parameters go in the description alone.
-func (o *other) read(t *testing.T, codec string) format.Format {
+// read takes the pictures of a file of a codec, or those in shades without a name.
+func (o *other) read(t *testing.T, file string) format.Format {
 	t.Helper()
-	data, err := os.ReadFile("../internal/video/testdata/shades." + codec)
+	name, codec, ok := strings.Cut(file, ".")
+	if !ok {
+		name, codec = "shades", file
+	}
+	data, err := os.ReadFile("../internal/video/testdata/" + name + "." + codec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,37 +511,21 @@ func TestAPictureThatWasOnItsWayAsTheConnectionEndedIsCounted(t *testing.T) {
 
 func TestAPictureThatNeverComesOutOfTheDecoderIsCounted(t *testing.T) {
 	t.Parallel()
-	data, err := os.ReadFile("../internal/video/testdata/reordered.h264")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var units h264.AnnexB
-	if err := units.Unmarshal(data); err != nil {
-		t.Fatal(err)
-	}
-	pictures := [][][]byte{nil} // Each with what comes before it.
-	for _, unit := range units {
-		last := len(pictures) - 1
-		if pictures[last] = append(pictures[last], unit); unit[0]&31 <= 5 {
-			pictures = append(pictures, nil)
-		}
-	}
-	pictures = pictures[:len(pictures)-1]
 	for name, c := range map[string]struct {
-		sent    [][][]byte
+		last    [][][]byte
 		skipped uint64
 	}{
-		"as the connection ends": {pictures, 1},
-		"before a broken one":    {append(slices.Clone(pictures), [][]byte{{0x65, 0x80}}), 2},
+		"as the connection ends": {nil, 1},
+		"before a broken one":    {[][][]byte{{{0x65, 0x80}}}, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			address, camera := serveOther(t, "h264")
+			address, camera := serveOther(t, "reordered.h264")
+			camera.sent = append(camera.sent, c.last...)
 			watcher := watch(t, address, client.TCP)
 			wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
-			camera.sent = c.sent
 			camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
-				if i >= len(c.sent) {
+				if i >= len(camera.sent) {
 					return nil
 				}
 				return packets
@@ -544,6 +533,43 @@ func TestAPictureThatNeverComesOutOfTheDecoderIsCounted(t *testing.T) {
 			wait(t, "another connection", func() bool { return watcher.Stats().Connections == 2 })
 			if stats := watcher.Stats(); stats.Pictures != 6 || stats.Skipped != c.skipped {
 				t.Errorf("%+v, want six pictures and %d skipped", stats, c.skipped)
+			}
+		})
+	}
+}
+
+// The file has twenty of the same pictures. Those at 5 and 13 are whole, and the three after each
+// need others from before it, as they are seen before it too:
+//
+//	ffmpeg -f lavfi -i "color=black:s=320x180:r=30,geq=lum='40+40*mod(N,5)':cb=128:cr=128" \
+//	  -frames:v 20 -pix_fmt yuv420p -c:v libx265 -x265-params \
+//	  bframes=3:b-adapt=0:keyint=8:min-keyint=8:open-gop=1:scenecut=0:info=0 open.h265
+func TestWhatNeedsPicturesFromBeforeAWholeOneIsNotPaintedWithoutThem(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		from, lost        int
+		pictures, skipped uint64
+	}{
+		// Two are in the decoder as the connection ends.
+		"nothing lost":          {0, -1, 11, 2},
+		"one lost before it":    {0, 3, 6, 6},
+		"it is the first there": {5, -1, 3, 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			address, camera := serveOther(t, "open.h265")
+			camera.sent = camera.sent[c.from:13]
+			watcher := watch(t, address, client.TCP)
+			wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
+			camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+				if i >= len(camera.sent) || i == c.lost {
+					return nil
+				}
+				return packets
+			})
+			wait(t, "another connection", func() bool { return watcher.Stats().Connections == 2 })
+			if stats := watcher.Stats(); stats.Pictures != c.pictures || stats.Skipped != c.skipped {
+				t.Errorf("%+v, want %d pictures and %d skipped", stats, c.pictures, c.skipped)
 			}
 		})
 	}
