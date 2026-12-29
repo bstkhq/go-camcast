@@ -260,11 +260,13 @@ func (o *other) read(t *testing.T, codec string) format.Format {
 	return f
 }
 
-// send sends pictures without end, at 50 a second, and loses the ones that lost says.
-func (o *other) send(t *testing.T, lost func(i int) bool) {
+// send sends pictures without end, at 50 a second. Change may do anything to the packets of
+// each one, or return none of them.
+func (o *other) send(t *testing.T, change func(i int, packets []*rtp.Packet) []*rtp.Packet) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	t.Cleanup(func() { cancel(); <-done })
+	start := time.Now()
 	go func() {
 		defer close(done)
 		for i := 0; ctx.Err() == nil; i++ {
@@ -273,18 +275,17 @@ func (o *other) send(t *testing.T, lost func(i int) bool) {
 				t.Error(err)
 				return
 			}
-			for _, packet := range packets {
+			captured := start.Add(time.Duration(i) * 20 * time.Millisecond)
+			for _, packet := range change(i, packets) {
 				packet.Timestamp = uint32(i * 1800)
-				if !lost(i) {
-					_ = o.stream.WritePacketRTP(o.media, packet)
-				}
+				_ = o.stream.WritePacketRTPWithNTP(o.media, packet, captured)
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
 	}()
 }
 
-func none(int) bool { return false }
+func untouched(_ int, packets []*rtp.Packet) []*rtp.Packet { return packets }
 
 // shaded reports whether the picture is one of those that were sent, whole.
 func shaded(m *image.RGBA) bool {
@@ -304,7 +305,7 @@ func TestClientWatchesOtherCameras(t *testing.T) {
 		t.Run(codec, func(t *testing.T) {
 			address, camera := serveOther(t, codec)
 			watcher := watch(t, address, client.TCP)
-			camera.send(t, none)
+			camera.send(t, untouched)
 			wait(t, "thirty pictures", func() bool { return watcher.Stats().Pictures >= 30 })
 			p, _ := watcher.Latest()
 			if !shaded(p.Image) {
@@ -322,7 +323,12 @@ func TestClientNeverPaintsAPictureWithoutTheOnesItNeeds(t *testing.T) {
 	address, camera := serveOther(t, "h265")
 	watcher := watch(t, address, client.TCP)
 	// Each tenth picture is whole. One is lost in the middle of each ten.
-	camera.send(t, func(i int) bool { return i%10 == 5 })
+	camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+		if i%10 == 5 {
+			return nil
+		}
+		return packets
+	})
 	var last uint64
 	wait(t, "sixty pictures", func() bool {
 		if p, ok := watcher.Latest(); ok && p.Number != last {
@@ -339,6 +345,76 @@ func TestClientNeverPaintsAPictureWithoutTheOnesItNeeds(t *testing.T) {
 	}
 }
 
+func TestABrokenPictureIsSkippedWithThoseThatNeedIt(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		codec  string
+		damage func(payload []byte) []byte
+	}{
+		"h264 cut":        {"h264", func(p []byte) []byte { return p[:len(p)*3/4] }},
+		"h265 cut":        {"h265", func(p []byte) []byte { return p[:len(p)*3/4] }},
+		"h264 unreadable": {"h264", func([]byte) []byte { return []byte{0x18, 0, 9, 1} }},
+		"h265 unreadable": {"h265", func([]byte) []byte { return []byte{0x60, 1, 0, 9, 1} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			address, camera := serveOther(t, c.codec)
+			watcher := watch(t, address, client.TCP)
+			camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+				if i%10 == 5 {
+					packets[0].Payload = c.damage(packets[0].Payload)
+				}
+				return packets
+			})
+			var last uint64
+			wait(t, "fifty pictures", func() bool {
+				if p, ok := watcher.Latest(); ok && p.Number != last {
+					last = p.Number
+					if !shaded(p.Image) {
+						t.Fatalf("picture %d has colour %v, which was not sent", p.Number, p.Image.RGBAAt(160, 90))
+					}
+				}
+				return last >= 50
+			})
+			if stats := watcher.Stats(); stats.LostPackets > 0 || stats.Skipped < 40 || stats.Skipped > stats.Pictures+15 {
+				t.Errorf("%+v, want five of each ten skipped and nothing lost", stats)
+			}
+		})
+	}
+}
+
+func TestAPictureHasItsOwnTimeWhenTheNextOneEndsIt(t *testing.T) {
+	t.Parallel()
+	address, camera := serveOther(t, "h264")
+	watcher := watch(t, address, client.TCP)
+	start := make(chan time.Time, 1)
+	camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+		if i == 0 {
+			start <- time.Now()
+		}
+		for _, p := range packets {
+			p.Marker = false
+		}
+		return packets
+	})
+	began := <-start
+	for range 20 {
+		var p client.Picture
+		wait(t, "picture with its time", func() bool {
+			var ok bool
+			p, ok = watcher.Latest()
+			return ok && !p.Captured.IsZero()
+		})
+		// Picture i has the shade i of five, and was captured 20 ms after the one before.
+		number := int(p.Captured.Sub(began)/time.Millisecond+10) / 20
+		luma := 40 + 40*(number%5)
+		if grey := uint8((luma - 16) * 255 / 219); !near(p.Image.RGBAAt(160, 90), color.RGBA{grey, grey, grey, 255}) {
+			t.Fatalf("picture %d by its time has colour %v, want %d", number, p.Image.RGBAAt(160, 90), grey)
+		}
+		time.Sleep(23 * time.Millisecond)
+	}
+}
+
 func TestClientConnectsAgainToASilentChannel(t *testing.T) {
 	t.Parallel()
 	address, camera := serveOther(t, "h264")
@@ -347,7 +423,7 @@ func TestClientConnectsAgainToASilentChannel(t *testing.T) {
 	if _, ok := watcher.Latest(); ok {
 		t.Error("a picture of a channel that gives none")
 	}
-	camera.send(t, none)
+	camera.send(t, untouched)
 	wait(t, "picture once there is one", func() bool { _, ok := watcher.Latest(); return ok })
 }
 

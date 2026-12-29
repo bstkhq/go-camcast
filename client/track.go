@@ -5,6 +5,9 @@ import (
 
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph264"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph265"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtpmjpeg"
 	"github.com/pion/rtp"
 
 	"github.com/bstkhq/go-camcast/internal/video"
@@ -26,25 +29,58 @@ type track struct {
 	last    uint32 // The timestamp of the last packet.
 	gap     bool   // Packets were lost since then.
 	damaged *uint32
+	refused *uint32 // The picture that had a packet nobody could read.
 }
+
+// arrived is a picture that came whole, or what is left of it.
+type arrived struct {
+	data  []byte // As FFmpeg reads it.
+	whole bool   // It needs no other picture, and lost nothing.
+	at    uint32 // Its timestamp.
+}
+
+var errUnread = errors.New("a packet that cannot be read")
 
 // lost says that packets are missing before the next one.
 func (t *track) lost() { t.gap = true }
 
-// unpack takes a packet and gives the units of a picture once it has them all. It is not
-// complete if a packet in its middle or at its end was lost. One that lost its start is
-// never whole.
-func (t *track) unpack(p *rtp.Packet) (units [][]byte, complete bool) {
+// unpack takes a packet and gives a picture once it has all its packets, or else nil. A
+// picture that lost a packet in its middle or at its end is not whole, and one that lost its
+// start never looks so. The error comes once for each picture that cannot be read, and what
+// follows of it is left out.
+func (t *track) unpack(p *rtp.Packet) (*arrived, error) {
 	if t.gap {
 		last := t.last
 		t.gap, t.damaged = false, &last
 	}
 	t.last = p.Timestamp
 	units, at, err := t.decode(p)
-	if err != nil {
-		return nil, false
+	if err != nil && !unfinished(err) && !is(t.refused, p.Timestamp) {
+		t.refused = &p.Timestamp
+		return nil, errUnread
 	}
-	return units, t.damaged == nil || at != *t.damaged
+	if err != nil || is(t.refused, at) {
+		return nil, nil
+	}
+	whole := t.whole(units)
+	return &arrived{t.join(units, whole), whole && !is(t.damaged, at), at}, nil
+}
+
+func is(noted *uint32, timestamp uint32) bool { return noted != nil && *noted == timestamp }
+
+// unfinished reports whether nothing is wrong with a packet: its picture has more to come, or
+// had its start before the client came or in a packet that was lost.
+func unfinished(err error) bool {
+	for _, usual := range []error{
+		rtpmjpeg.ErrMorePacketsNeeded, rtpmjpeg.ErrNonStartingPacketAndNoPrevious,
+		rtph264.ErrMorePacketsNeeded, rtph264.ErrNonStartingPacketAndNoPrevious,
+		rtph265.ErrMorePacketsNeeded, rtph265.ErrNonStartingPacketAndNoPrevious,
+	} {
+		if errors.Is(err, usual) {
+			return true
+		}
+	}
+	return false
 }
 
 func findTrack(session *description.Session) (*description.Media, *track, error) {
@@ -125,11 +161,11 @@ func has(match func(unit []byte) bool) func([][]byte) bool {
 }
 
 // join puts the units together as FFmpeg reads them.
-func (t *track) join(units [][]byte) []byte {
+func (t *track) join(units [][]byte, whole bool) []byte {
 	if t.codec == video.JPEG {
 		return units[0]
 	}
-	if t.whole(units) {
+	if whole {
 		units = append(append([][]byte{}, t.parameters...), units...)
 	}
 	size := 0

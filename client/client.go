@@ -67,7 +67,7 @@ type Stats struct {
 	Connections uint64
 	Pictures    uint64 // Ready to paint.
 	LostPackets uint64
-	Skipped     uint64 // Came whole and were not painted: broken, late or in need of a lost one.
+	Skipped     uint64 // Came and were not painted: broken, late or in need of a lost one.
 }
 
 // Client watches a channel.
@@ -128,6 +128,10 @@ func (c *Client) count(add func(*Stats)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	add(&c.stats)
+}
+
+func (c *Client) skip(pictures int) {
+	c.count(func(s *Stats) { s.Skipped += uint64(pictures) })
 }
 
 func (c *Client) run(ctx context.Context) {
@@ -193,14 +197,17 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 		t.lost()
 	}
 	conn.OnPacketRTP(media, t.format, func(packet *rtp.Packet) {
-		units, complete := t.unpack(packet)
-		if units == nil {
+		picture, err := t.unpack(packet)
+		if err != nil {
+			pictures.broken()
+			c.skip(1)
+		}
+		if picture == nil {
 			return
 		}
-		captured, _ := conn.PacketNTP(media, packet)
-		if skipped := pictures.push(compressed{t.join(units), complete && t.whole(units), captured}); skipped > 0 {
-			c.count(func(s *Stats) { s.Skipped += uint64(skipped) })
-		}
+		// The picture may be the one before this packet's.
+		captured, _ := conn.PacketNTP(media, &rtp.Packet{Header: rtp.Header{PayloadType: packet.PayloadType, Timestamp: picture.at}})
+		c.skip(pictures.push(compressed{picture.data, picture.whole, captured}))
 	})
 	if _, err := conn.Play(nil); err != nil {
 		return err
@@ -235,13 +242,12 @@ func (c *Client) decode(ctx context.Context, decoder *video.Decoder, pictures *q
 // paint makes ready what waits, and reports whether there was a picture in it.
 func (c *Client) paint(decoder *video.Decoder, pictures *queue) (painted bool) {
 	for next, ok := pictures.pop(); ok; next, ok = pictures.pop() {
-		picture, err := decoder.Decode(next.data)
+		picture, captured, err := decoder.Decode(next.data, next.captured)
 		if err != nil {
-			skipped := 1 + pictures.spoiled()
-			c.count(func(s *Stats) { s.Skipped += uint64(skipped) })
+			c.skip(1 + pictures.spoiled())
 		}
 		if picture != nil {
-			c.show(picture, next.captured)
+			c.show(picture, captured)
 			painted = true
 		}
 	}

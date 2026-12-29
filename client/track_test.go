@@ -41,13 +41,15 @@ func TestAPictureThatLostAPacketIsNeverWhole(t *testing.T) {
 					track.lost()
 					continue
 				}
-				if units, complete := track.unpack(p); units != nil {
-					got = append(got, complete && track.whole(units))
+				if picture, err := track.unpack(p); err != nil {
+					t.Fatal(err)
+				} else if picture != nil {
+					got = append(got, picture.whole)
 				}
 			}
 			// The start of another picture ends one that lost its last packet.
-			if units, complete := track.unpack(&rtp.Packet{Header: rtp.Header{Timestamp: 9000, Marker: true}, Payload: c.pictures[1][0]}); units != nil {
-				got = append(got, complete && track.whole(units))
+			if picture, _ := track.unpack(&rtp.Packet{Header: rtp.Header{Timestamp: 9000, Marker: true}, Payload: c.pictures[1][0]}); picture != nil {
+				got = append(got, picture.whole)
 			}
 			whole := []bool{missing/3 != 0 || missing < 0, false, missing/3 != 2 || missing < 0}
 			for i, want := range whole {
@@ -55,6 +57,44 @@ func TestAPictureThatLostAPacketIsNeverWhole(t *testing.T) {
 					t.Errorf("%s without packet %d: picture %d is whole: %v", name, missing, i, got[i])
 				}
 			}
+		}
+	}
+}
+
+func TestAPictureThatCannotBeReadIsSaidOnce(t *testing.T) {
+	jpeg, err := jpegTrack(&format.MJPEG{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h264, err := h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h265, err := h265Track(&format.H265{PayloadTyp: 96})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		track *track
+		bad   []byte
+		good  []byte // A slice that would make a picture on its own.
+	}{
+		"jpeg": {jpeg, []byte{1, 2, 3}, []byte{1, 2, 3}},
+		"h264": {h264, []byte{0x18, 0, 9, 1}, slices264[0][0]},
+		"h265": {h265, []byte{0x60, 1, 0, 9, 1}, slices265[0][0]},
+	} {
+		said := 0
+		for i, payload := range [][]byte{c.bad, c.bad, c.good} {
+			picture, err := c.track.unpack(&rtp.Packet{Header: rtp.Header{Timestamp: 3000, Marker: i > 0}, Payload: payload})
+			if picture != nil {
+				t.Errorf("%s: packet %d gave a picture", name, i)
+			}
+			if err != nil {
+				said++
+			}
+		}
+		if said != 1 {
+			t.Errorf("%s: a picture that cannot be read was said %d times", name, said)
 		}
 	}
 }
