@@ -434,6 +434,8 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 		"h265 before one with good ones":    {"h265", bad5, []int{0, -1, -6, 0, 0}, 4, 1},
 		"h264 good ones and one in need":    {"h264", bad4, []int{0, -1, -7, 2, 0}, 2, 2},
 		"h264 a cut one and good ones":      {"h264", bad4, []int{0, -1, -5, -6, 0}, 3, 2},
+		"h264 and good ones at the end":     {"h264", bad4, []int{0, -1, -7}, 1, 1},
+		"h265 and good ones at the end":     {"h265", bad5, []int{0, -1, -7}, 1, 1},
 		"h264 twice":                        {"h264", bad4, []int{0, -1, 0, -1, 2, 0}, 3, 3},
 		"h265 twice":                        {"h265", bad5, []int{0, -1, 0, -1, 2, 0}, 3, 3},
 	} {
@@ -481,6 +483,24 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 				t.Errorf("%+v, want %d pictures and %d skipped", stats, c.pictures, c.skipped)
 			}
 		})
+	}
+}
+
+func TestAPictureThatWasOnItsWayAsTheConnectionEndedIsCounted(t *testing.T) {
+	t.Parallel()
+	address, camera := serveOther(t, "h264")
+	watcher := watch(t, address, client.TCP)
+	wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
+	camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+		if i > 3 {
+			return nil
+		}
+		packets[len(packets)-1].Marker = i < 3 // Nobody knows whether the last one goes on.
+		return packets
+	})
+	wait(t, "another connection", func() bool { return watcher.Stats().Connections == 2 })
+	if stats := watcher.Stats(); stats.Pictures != 3 || stats.Skipped != 1 {
+		t.Errorf("%+v, want three pictures and one skipped", stats)
 	}
 }
 

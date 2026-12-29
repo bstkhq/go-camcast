@@ -368,6 +368,9 @@ func TestParametersOnTheirOwnAreForAWholePictureUntilOneProvesThem(t *testing.T)
 		for i, unit := range c.units {
 			for _, p := range track.add(packet(i, true, unit)) {
 				broken += p.bad
+				if p.data == nil {
+					broken++
+				}
 				if p.whole && c.reads {
 					track.proven.add(p.names)
 				}

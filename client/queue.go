@@ -104,6 +104,13 @@ func (q *queue) spoiled() (skipped int) {
 	return next
 }
 
+// left is how many pictures still wait.
+func (q *queue) left() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.waiting)
+}
+
 func (q *queue) pop() (compressed, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

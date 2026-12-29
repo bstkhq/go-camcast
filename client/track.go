@@ -41,7 +41,6 @@ type between struct {
 	// is not, they were a damaged part of another.
 	parameters known
 	doubts     doubts
-	bad        int // Pictures that were taken for parameters, not counted yet.
 }
 
 // unpack takes a packet, and gives the units of a picture with its last one.
@@ -110,10 +109,12 @@ func (t *track) end(out []arrived) []arrived {
 	return t.sort(out, picture, before, units)
 }
 
+// left is how many pictures came in part, once no more packets come.
+func (t *track) left() int { return min(len(t.open.packets), 1) }
+
 // broken adds a picture that cannot be read. The parameters before it are still for the next
 // whole one.
 func (t *track) broken(out []arrived, picture arrived, before between) []arrived {
-	picture.bad = before.bad
 	t.between = between{parameters: before.parameters, doubts: before.doubts}
 	return append(out, picture)
 }
@@ -130,10 +131,10 @@ func (t *track) sort(out []arrived, picture arrived, before between, units [][]b
 	}
 	picture.whole = t.syntax.is(units[first], t.syntax.whole)
 	if !picture.whole && len(before.doubts) > 0 {
-		before = between{parameters: t.parameters, bad: before.bad + before.doubts.total()}
+		picture.bad, before = before.doubts.total(), between{parameters: t.parameters}
 	}
 	taken, rest := before.parameters.learn(t.syntax, units)
-	picture.bad = before.bad + before.doubts.replace(taken)
+	picture.bad += before.doubts.replace(taken)
 	picture.doubts = before.doubts
 	t.parameters = before.parameters
 	t.between.parameters = t.parameters
@@ -154,7 +155,9 @@ func (t *track) wait(out []arrived, picture arrived, before between, units [][]b
 	if slices.ContainsFunc(rest, func(unit []byte) bool { return !t.syntax.sound(unit, t.syntax.before) }) {
 		return t.broken(out, picture, before)
 	}
-	before.bad += before.doubts.replace(taken)
+	if bad := before.doubts.replace(taken); bad > 0 {
+		out = append(out, arrived{at: picture.at, bad: bad - 1}) // It counts for one itself.
+	}
 	if others := t.proven.others(taken); len(others) > 0 {
 		before.doubts.add(doubt{others[0], 1})
 	}

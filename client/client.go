@@ -243,7 +243,10 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	log.Info("watching", "format", t.codec)
 	ended := make(chan error, 1)
 	go func() { ended <- conn.Wait() }()
-	return c.decode(ctx, &reader{Decoder: decoder, good: described, proven: &t.proven, skip: c.skip}, pictures, ended)
+	err = c.decode(ctx, &reader{Decoder: decoder, good: described, proven: &t.proven, skip: c.skip}, pictures, ended)
+	conn.Close() // Nothing more comes after it.
+	c.skip(t.left() + pictures.left())
+	return err
 }
 
 // decode makes pictures ready until the connection ends or nothing comes.
