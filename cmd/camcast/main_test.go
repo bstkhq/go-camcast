@@ -10,9 +10,16 @@ import (
 	"time"
 
 	"github.com/bstkhq/go-camcast/client"
+	"github.com/bstkhq/go-camcast/internal/video"
 )
 
 func TestTheExampleFileIsSeenOnEachChannel(t *testing.T) {
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -35,10 +42,7 @@ func TestTheExampleFileIsSeenOnEachChannel(t *testing.T) {
 	for channel, width := range map[string]int{"original": 1280, "live": 1280, "small": 640} {
 		c, err := client.Open("rtsp://"+listen+"/room/"+channel, client.Options{})
 		if err != nil {
-			if os.Getenv("CI") != "" {
-				t.Fatal(err)
-			}
-			t.Skip("needs FFmpeg's libraries:", err)
+			t.Fatal(err)
 		}
 		defer c.Close()
 		for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {

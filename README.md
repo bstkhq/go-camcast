@@ -36,7 +36,7 @@ go run ./cmd/camwatch rtsp://127.0.0.1:8554/room/live      # pictures a second a
 go run -C examples/viewer . rtsp://127.0.0.1:8554/room/original      # in a window
 ```
 
-`camwatch` goes on until Ctrl+C, and then says what was lost and the longest gap.
+`camwatch` goes on until Ctrl+C, or for a day, and then says what was lost and the longest gap.
 
 - [`examples/server`](examples/server) is a program that uses the camera and shares it. Give
   it a webcam with `-device /dev/video0`, or on Windows with the camera's name.

@@ -52,15 +52,20 @@ func (s *stage) Layout(width, height int) (int, int) { return width, height }
 var theatre = &stage{viewer: make(chan *viewer), middles: make(chan color.Color), done: make(chan struct{})}
 
 func TestMain(m *testing.M) {
-	code := 1
+	code := make(chan int, 1)
 	go func() {
-		defer close(theatre.done)
-		code = m.Run()
+		code <- m.Run()
+		close(theatre.done)
 	}()
 	if err := ebiten.RunGame(theatre); err != nil {
 		panic(err)
 	}
-	os.Exit(code)
+	select {
+	case code := <-code:
+		os.Exit(code)
+	default:
+		panic("the window was closed before the tests ended")
+	}
 }
 
 func TestTheViewerShowsTheCamera(t *testing.T) {

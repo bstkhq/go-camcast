@@ -14,14 +14,9 @@ import (
 	"github.com/bstkhq/go-camcast/server"
 )
 
-func TestCamwatchMeasuresAChannel(t *testing.T) {
-	t.Parallel()
-	if err := video.Load(); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal(err)
-		}
-		t.Skip("needs FFmpeg's libraries:", err)
-	}
+// share serves a test picture and returns its address.
+func share(t *testing.T) string {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -35,9 +30,21 @@ func TestCamwatchMeasuresAChannel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	t.Cleanup(s.Close)
+	return "rtsp://" + listen + "/room/original"
+}
+
+func TestCamwatchMeasuresAChannel(t *testing.T) {
+	t.Parallel()
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
+	address := share(t)
 	var out bytes.Buffer
-	if err := run(t.Context(), []string{"-for", "3500ms", "rtsp://" + listen + "/room/original"}, &out); err != nil {
+	if err := run(t.Context(), []string{"-for", "3500ms", address}, &out); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{" pictures, delay ", "Connections:", "LostPackets:0", "longest gap ", "worst second "} {
@@ -52,6 +59,46 @@ func TestCamwatchRefusesWhatItDoesNotKnow(t *testing.T) {
 		if err := run(t.Context(), args, &bytes.Buffer{}); err == nil {
 			t.Errorf("camwatch %v was taken", args)
 		}
+	}
+}
+
+// stuck is a reader of the lines that stops for a while at the first one.
+type stuck struct {
+	bytes.Buffer
+	pause time.Duration
+}
+
+func (s *stuck) Write(p []byte) (int, error) {
+	time.Sleep(s.pause)
+	s.pause = 0
+	return s.Buffer.Write(p)
+}
+
+func TestCamwatchMeasuresTheChannelAndNotWhoReadsIt(t *testing.T) {
+	if err := video.Load(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("needs FFmpeg's libraries:", err)
+	}
+	t.Parallel()
+	address := share(t)
+	out := &stuck{pause: 1500 * time.Millisecond}
+	if err := run(t.Context(), []string{"-for", "4500ms", address}, out); err != nil {
+		t.Fatal(err)
+	}
+	var gap time.Duration
+	lines := strings.Split(out.String(), "\n")
+	for _, line := range lines {
+		if text, ok := strings.CutPrefix(line, "longest gap "); ok {
+			gap, _ = time.ParseDuration(strings.Split(text, ",")[0])
+		}
+	}
+	if gap == 0 || gap > 500*time.Millisecond {
+		t.Errorf("longest gap %v while the reader stopped for 1.5 s:\n%s", gap, out.String())
+	}
+	if n := strings.Count(out.String(), " pictures, delay "); n != 4 {
+		t.Errorf("%d lines of a second, want 4:\n%s", n, out.String())
 	}
 }
 
