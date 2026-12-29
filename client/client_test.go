@@ -1,0 +1,387 @@
+package client_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+	"github.com/pion/rtp"
+
+	"github.com/bstkhq/go-camcast/client"
+	"github.com/bstkhq/go-camcast/server"
+)
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// recording is a file of JPEGs of one colour, which plays as a camera.
+func recording(t *testing.T, c color.Color) string {
+	t.Helper()
+	m := image.NewRGBA(image.Rect(0, 0, 320, 240))
+	draw.Draw(m, m.Rect, image.NewUniform(c), image.Point{}, draw.Src)
+	var picture bytes.Buffer
+	if err := jpeg.Encode(&picture, m, nil); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "camera.mjpg")
+	if err := os.WriteFile(path, bytes.Repeat(picture.Bytes(), 3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// places counts the addresses that this program's tests have used.
+var places atomic.Int32
+
+// place is an address and a first port that no other test uses, not even one of another
+// program that runs these at the same time: each has an address of the computer's own, by its
+// number, where a system allows it.
+func place() (address string, port int) {
+	id := os.Getpid()
+	address = fmt.Sprintf("127.%d.%d.%d", 1+id>>16&0x7f, id>>8&0xff, id&0xff)
+	if l, err := net.Listen("tcp", address+":0"); err != nil {
+		address = "127.0.0.1"
+	} else {
+		_ = l.Close()
+	}
+	return address, 20000 + 4*int(places.Add(1))
+}
+
+func config(t *testing.T) server.Config {
+	t.Helper()
+	address, port := place()
+	return server.Config{
+		Listen: fmt.Sprintf("%s:%d", address, port), UDPPort: port,
+		Cameras: map[string]server.CameraConfig{"room": {
+			Capture:  server.Capture{Device: "file:" + recording(t, color.RGBA{200, 40, 40, 255}), Size: server.Size{Width: 320, Height: 240}, FPS: 30},
+			Channels: map[string]server.Channel{"original": {Format: "jpeg"}},
+		}},
+	}
+}
+
+func serve(t *testing.T, c server.Config) *server.Server {
+	t.Helper()
+	s, err := server.Open(c, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+func watch(t *testing.T, address string, transport client.Transport) *client.Client {
+	t.Helper()
+	c, err := client.Open(address, client.Options{Transport: transport, Log: quiet})
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skipf("needs FFmpeg's libraries: %v", err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+func wait(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if done() {
+			return
+		}
+	}
+	t.Fatalf("no %s in time", what)
+}
+
+func TestClientSeesWhatTheCameraSees(t *testing.T) {
+	t.Parallel()
+	c := config(t)
+	serve(t, c)
+	for name, transport := range map[string]client.Transport{"tcp": client.TCP, "udp": client.UDP} {
+		t.Run(name, func(t *testing.T) {
+			watcher := watch(t, "rtsp://"+c.Listen+"/room/original", transport)
+			var p client.Picture
+			wait(t, "picture with its time", func() bool {
+				var ok bool
+				p, ok = watcher.Latest()
+				return ok && !p.Captured.IsZero()
+			})
+			if p.Image.Rect.Size() != image.Pt(320, 240) {
+				t.Errorf("size %v, want 320x240", p.Image.Rect)
+			}
+			if got := p.Image.RGBAAt(160, 120); !near(got, color.RGBA{200, 40, 40, 255}) {
+				t.Errorf("colour %v, want the camera's red", got)
+			}
+			if delay := p.Ready.Sub(p.Captured); delay < 0 || delay > 2*time.Second {
+				t.Errorf("ready %v after it was captured", delay)
+			}
+			if stats := watcher.Stats(); stats.Connections != 1 || stats.Pictures < p.Number || p.Number == 0 {
+				t.Errorf("%+v after picture %d", stats, p.Number)
+			}
+		})
+	}
+}
+
+func near(a, b color.RGBA) bool {
+	for _, d := range []int{int(a.R) - int(b.R), int(a.G) - int(b.G), int(a.B) - int(b.B)} {
+		if d < -12 || d > 12 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestClientComesBackWhenTheServerDoes(t *testing.T) {
+	t.Parallel()
+	c := config(t)
+	first := serve(t, c)
+	watcher := watch(t, "rtsp://"+c.Listen+"/room/original", client.TCP)
+	seeing := func() bool { _, ok := watcher.Latest(); return ok }
+	wait(t, "picture", seeing)
+	first.Close()
+	wait(t, "end of the old picture", func() bool { return !seeing() })
+	serve(t, c)
+	start := time.Now()
+	wait(t, "picture after the server came back", seeing)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("came back in %v, want under 5 s", took)
+	}
+}
+
+func TestOpenRefusesWhatIsNoChannel(t *testing.T) {
+	for address, options := range map[string]client.Options{"http://here/room/live": {}, "rtsp://here/room/live": {Transport: 7}} {
+		if c, err := client.Open(address, options); err == nil {
+			c.Close()
+			t.Errorf("%s with %+v was taken", address, options)
+		}
+	}
+}
+
+// other is an RTSP camera that is not of this library. It serves the flat pictures that the
+// decoder's tests use, or nothing at all.
+type other struct {
+	stream *gortsplib.ServerStream
+	media  *description.Media
+	encode func([][]byte) ([]*rtp.Packet, error)
+	sent   [][][]byte // The units of each picture.
+}
+
+func (o *other) OnDescribe(*gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	return &base.Response{StatusCode: base.StatusOK}, o.stream, nil
+}
+
+func (o *other) OnSetup(*gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	return &base.Response{StatusCode: base.StatusOK}, o.stream, nil
+}
+
+func (o *other) OnPlay(*gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	return &base.Response{StatusCode: base.StatusOK}, nil
+}
+
+// serveOther serves a format of video, h264 or h265, or sound alone.
+func serveOther(t *testing.T, codec string) (address string, camera *other) {
+	t.Helper()
+	camera = &other{}
+	var video format.Format = &format.Opus{PayloadTyp: 96, ChannelCount: 2}
+	kind := description.MediaTypeAudio
+	if codec != "sound" {
+		kind = description.MediaTypeVideo
+		video = camera.read(t, codec)
+	}
+	camera.media = &description.Media{Type: kind, Formats: []format.Format{video}}
+	host, port := place()
+	listen := fmt.Sprintf("%s:%d", host, port)
+	s := &gortsplib.Server{Handler: camera, RTSPAddress: listen, SenderReportPeriod: 100 * time.Millisecond}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	camera.stream = &gortsplib.ServerStream{Server: s, Desc: &description.Session{Medias: []*description.Media{camera.media}}}
+	if err := camera.stream.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(camera.stream.Close)
+	return "rtsp://" + listen + "/live", camera
+}
+
+// read takes the pictures of a file apart. Their parameters go in the description alone.
+func (o *other) read(t *testing.T, codec string) format.Format {
+	t.Helper()
+	data, err := os.ReadFile("../internal/video/testdata/shades." + codec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var units h264.AnnexB
+	if err := units.Unmarshal(data); err != nil {
+		t.Fatal(err)
+	}
+	parameters := map[byte][]byte{}
+	for _, unit := range units {
+		if kind := unit[0] & 31; codec == "h264" && kind > 5 {
+			parameters[kind] = unit
+		} else if kind := unit[0] >> 1 & 63; codec == "h265" && kind >= 32 {
+			parameters[kind] = unit
+		} else {
+			o.sent = append(o.sent, [][]byte{unit})
+		}
+	}
+	if codec == "h264" {
+		f := &format.H264{PayloadTyp: 96, PacketizationMode: 1, SPS: parameters[7], PPS: parameters[8]}
+		encoder, err := f.CreateEncoder()
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.encode = encoder.Encode
+		return f
+	}
+	f := &format.H265{PayloadTyp: 96, VPS: parameters[32], SPS: parameters[33], PPS: parameters[34]}
+	encoder, err := f.CreateEncoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.encode = encoder.Encode
+	return f
+}
+
+// send sends pictures without end, at 50 a second, and loses the ones that lost says.
+func (o *other) send(t *testing.T, lost func(i int) bool) {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	go func() {
+		defer close(done)
+		for i := 0; ctx.Err() == nil; i++ {
+			packets, err := o.encode(o.sent[i%len(o.sent)])
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for _, packet := range packets {
+				packet.Timestamp = uint32(i * 1800)
+				if !lost(i) {
+					_ = o.stream.WritePacketRTP(o.media, packet)
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+}
+
+func none(int) bool { return false }
+
+// shaded reports whether the picture is one of those that were sent, whole.
+func shaded(m *image.RGBA) bool {
+	for i := range 5 {
+		luma := 40 + 40*i
+		grey := uint8((luma - 16) * 255 / 219)
+		if near(m.RGBAAt(160, 90), color.RGBA{grey, grey, grey, 255}) && near(m.RGBAAt(5, 170), color.RGBA{grey, grey, grey, 255}) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestClientWatchesOtherCameras(t *testing.T) {
+	t.Parallel()
+	for _, codec := range []string{"h264", "h265"} {
+		t.Run(codec, func(t *testing.T) {
+			address, camera := serveOther(t, codec)
+			watcher := watch(t, address, client.TCP)
+			camera.send(t, none)
+			wait(t, "thirty pictures", func() bool { return watcher.Stats().Pictures >= 30 })
+			p, _ := watcher.Latest()
+			if !shaded(p.Image) {
+				t.Errorf("colour %v, which was not sent", p.Image.RGBAAt(160, 90))
+			}
+			if stats := watcher.Stats(); stats.LostPackets > 0 {
+				t.Errorf("%+v, and nothing was lost", stats)
+			}
+		})
+	}
+}
+
+func TestClientNeverPaintsAPictureWithoutTheOnesItNeeds(t *testing.T) {
+	t.Parallel()
+	address, camera := serveOther(t, "h265")
+	watcher := watch(t, address, client.TCP)
+	// Each tenth picture is whole. One is lost in the middle of each ten.
+	camera.send(t, func(i int) bool { return i%10 == 5 })
+	var last uint64
+	wait(t, "sixty pictures", func() bool {
+		if p, ok := watcher.Latest(); ok && p.Number != last {
+			last = p.Number
+			if !shaded(p.Image) {
+				t.Fatalf("picture %d has colour %v, which was not sent", p.Number, p.Image.RGBAAt(160, 90))
+			}
+		}
+		return last >= 60
+	})
+	stats := watcher.Stats()
+	if stats.LostPackets < 8 || stats.Skipped < 3*stats.LostPackets || stats.Connections != 1 {
+		t.Errorf("%+v, want a packet lost and four pictures skipped in each ten", stats)
+	}
+}
+
+func TestClientConnectsAgainToASilentChannel(t *testing.T) {
+	t.Parallel()
+	address, camera := serveOther(t, "h264")
+	watcher := watch(t, address, client.TCP)
+	wait(t, "second connection", func() bool { return watcher.Stats().Connections >= 2 })
+	if _, ok := watcher.Latest(); ok {
+		t.Error("a picture of a channel that gives none")
+	}
+	camera.send(t, none)
+	wait(t, "picture once there is one", func() bool { _, ok := watcher.Latest(); return ok })
+}
+
+func TestClientSaysWhyItSeesNothing(t *testing.T) {
+	t.Parallel()
+	address, _ := serveOther(t, "sound")
+	watch(t, address, client.TCP).Close() // It skips the test without FFmpeg.
+	log := &journal{}
+	c, err := client.Open(address, client.Options{Log: slog.New(slog.NewTextHandler(log, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	wait(t, "reason in the log", func() bool { return log.count("no video in jpeg, h264 or h265") > 0 })
+	time.Sleep(1200 * time.Millisecond) // It has tried twice more.
+	if said := log.count("camera lost"); said != 1 {
+		t.Errorf("the same reason %d times in the log, want once", said)
+	}
+}
+
+// journal keeps what a client logs.
+type journal struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (j *journal) Write(p []byte) (int, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.text.Write(p)
+}
+
+func (j *journal) count(words string) int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return strings.Count(j.text.String(), words)
+}
