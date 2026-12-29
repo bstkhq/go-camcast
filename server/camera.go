@@ -38,7 +38,7 @@ type Camera struct {
 func newCamera(ctx context.Context, name string, c Capture, log *slog.Logger) *Camera {
 	return &Camera{
 		name:        name,
-		source:      capture.Source{Device: c.Device, Width: c.Size.Width, Height: c.Size.Height, FPS: c.FPS},
+		source:      c.source(),
 		log:         log.With("camera", name),
 		closed:      ctx,
 		subscribers: map[chan Frame]struct{}{},

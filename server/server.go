@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"os"
 	"runtime"
@@ -76,18 +77,34 @@ func readUsers(path string) (map[string]string, error) {
 	if path == "" {
 		return nil, nil
 	}
-	info, err := os.Stat(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%s holds passwords and others can read it, want mode 600", path)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := private(runtime.GOOS, info.Mode()); err != nil {
+		return nil, fmt.Errorf("%s holds passwords, and %w", path, err)
 	}
 	users := map[string]string{}
-	if err := readYAML(path, &users); err != nil {
+	if err := decode(f, &users); err != nil {
 		return nil, err
 	}
 	return users, checkUsers(path, users)
+}
+
+// private refuses a file that others can read, or may.
+func private(platform string, mode os.FileMode) error {
+	if platform == "windows" {
+		return errors.New("on Windows there is no telling who can read it")
+	}
+	if mode.Perm()&0o077 != 0 {
+		return errors.New("others can read it, want mode 600")
+	}
+	return nil
 }
 
 func checkUsers(path string, users map[string]string) error {
@@ -156,7 +173,23 @@ func (s *Server) service(h *handler) *gortsplib.Server {
 		service.MulticastRTPPort, service.MulticastRTCPPort = s.config.UDPPort+2, s.config.UDPPort+3
 	}
 	h.tcp = slices.Contains(s.config.Transports, "tcp")
+	h.groups = s.groups()
 	return service
+}
+
+// groups gives each channel a multicast address of its own, the same each time. gortsplib
+// would give the next one of the range whenever somebody comes, and in time one in use.
+func (s *Server) groups() map[string]gortsplib.StreamMediaMulticastParams {
+	groups := map[string]gortsplib.StreamMediaMulticastParams{}
+	if s.config.Multicast == "" {
+		return groups
+	}
+	at := netip.MustParsePrefix(s.config.Multicast).Masked().Addr()
+	for _, path := range slices.Sorted(maps.Keys(s.channels)) {
+		groups[path] = gortsplib.StreamMediaMulticastParams{IP: at.AsSlice(), RTPPort: s.config.UDPPort + 2, RTCPPort: s.config.UDPPort + 3}
+		at = at.Next()
+	}
+	return groups
 }
 
 // handler answers what viewers ask of one RTSP service.
@@ -164,6 +197,7 @@ type handler struct {
 	users    map[string]string
 	channels map[string]*channel
 	tcp      bool
+	groups   map[string]gortsplib.StreamMediaMulticastParams // By path, for multicast.
 
 	mu      sync.Mutex
 	streams map[string]*gortsplib.ServerStream
@@ -178,6 +212,9 @@ func (h *handler) start(service *gortsplib.Server) error {
 	}
 	for path, c := range h.channels {
 		stream := &gortsplib.ServerStream{Server: service, Desc: &description.Session{Medias: []*description.Media{c.media}}}
+		if group, ok := h.groups[path]; ok {
+			stream.MulticastParams = map[*description.Media]gortsplib.StreamMediaMulticastParams{c.media: group}
+		}
 		if err := stream.Initialize(); err != nil {
 			return err
 		}
@@ -229,7 +266,7 @@ func (h *handler) OnSetup(c *gortsplib.ServerHandlerOnSetupCtx) (*base.Response,
 
 // OnPlay implements gortsplib.ServerHandlerOnPlay.
 func (h *handler) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
-	if channel := h.channels[strings.Trim(c.Session.Path(), "/")]; channel != nil {
+	if channel := h.channel(c.Session); channel != nil {
 		user, _ := c.Conn.UserData().(string)
 		channel.join(c.Session, viewer{c.Conn.NetConn().RemoteAddr().String(), user, c.Session.Transport().Protocol, time.Now()})
 	}
@@ -248,9 +285,14 @@ func (h *handler) OnSessionClose(c *gortsplib.ServerHandlerOnSessionCloseCtx) {
 }
 
 func (h *handler) gone(session *gortsplib.ServerSession, reason error) {
-	for _, channel := range h.channels {
+	if channel := h.channel(session); channel != nil {
 		channel.leave(session, reason)
 	}
+}
+
+// channel is the one a session set up, or nil.
+func (h *handler) channel(session *gortsplib.ServerSession) *channel {
+	return h.channels[strings.Trim(session.Path(), "/")]
 }
 
 // OnStreamWriteError implements gortsplib.ServerHandlerOnStreamWriteError. A slow viewer

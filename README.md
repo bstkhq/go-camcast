@@ -71,12 +71,12 @@ cameras:
 
 | Setting | Meaning |
 | --- | --- |
-| `listen` | This computer's IP address and a port. `0.0.0.0` and `::` are refused. |
+| `listen` | This computer's IP address and a port. Every address, as `0.0.0.0` and `::`, is refused. |
 | `transports` | Of `tcp`, `udp` and `multicast`. `[tcp, udp]` unless said. |
 | `udp_port` | Even port that UDP pictures leave from; the next one is used too, and the two after them for multicast. 8000 unless said. |
-| `multicast` | Range for multicast, as `239.1.1.0/24`. Everyone on the network gets the packets. |
-| `users_file` | YAML file of `name: password`, mode 600. **Without it anyone who reaches the address can watch.** |
-| `capture.device` | A V4L2 path on Linux or a DirectShow name on Windows, of a camera that gives JPEG in this mode. Also `file:` and a recording of consecutive JPEGs, or `test:` for a test picture. |
+| `multicast` | Range for multicast, as `239.1.1.0/24`, with an address for each channel. Everyone on the network gets the packets. |
+| `users_file` | YAML file of `name: password`, mode 600. Not on Windows, where who can read a file is not checked. **Without it anyone who reaches the address can watch.** |
+| `capture.device` | A V4L2 path on Linux or a DirectShow name on Windows, of a camera that gives JPEG in this mode. Also `file:` and a recording of consecutive JPEGs, or `test:` for a test picture of up to 3840 pixels a side and 120 fps. |
 | `format` | `jpeg` is what the camera gives, untouched. |
 
 The log says who watches, from which address, on which channel and until when.
@@ -86,8 +86,9 @@ each viewer at 1080p30.
 
 ## Limits
 
-- RTP carries JPEG of up to 2040 pixels a side, baseline, in 4:2:0 or 4:2:2 and with the
-  standard Huffman tables. The log says so when a camera's cannot travel.
+- RTP carries JPEG of up to 2040 pixels a side, in multiples of 8, baseline, in 4:2:0 or
+  4:2:2 and with the standard Huffman tables. A channel of another size is refused, and the
+  log says so when a camera's pictures cannot travel for the rest.
 - On Windows, a camera that offers raw video at the size and rate it is asked for, besides
   JPEG, may open as raw video. It is refused then, and the error says so. DirectShow picks the
   first mode that fits, and [go-ffmpeg-ffi](https://github.com/bstkhq/go-ffmpeg-ffi) cannot ask

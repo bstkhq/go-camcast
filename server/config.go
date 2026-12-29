@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"regexp"
@@ -11,12 +12,15 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/bstkhq/go-camcast/internal/capture"
+	"github.com/bstkhq/go-camcast/internal/jpegrtp"
 )
 
 // Config says which cameras to open, how to share them and where.
 type Config struct {
 	// Listen is the IP address and port of this computer to serve on. It is never every
-	// address: 0.0.0.0 and :: are refused.
+	// address: 0.0.0.0 and :: are refused. So is port 0, as nobody would know which one it is.
 	Listen string `yaml:"listen"`
 	// Transports are how pictures may travel, of tcp, udp and multicast. None said means
 	// tcp and udp.
@@ -24,10 +28,11 @@ type Config struct {
 	// UDPPort is the even port udp pictures leave from. The next one is used too. Zero
 	// means 8000.
 	UDPPort int `yaml:"udp_port"`
-	// Multicast is where multicast pictures go, as 239.1.1.0/24. Whoever is on the network
-	// gets them, users or not.
+	// Multicast is where multicast pictures go, as 239.1.1.0/24, an address for each
+	// channel. Whoever is on the network gets them, users or not.
 	Multicast string `yaml:"multicast"`
-	// UsersFile is a YAML file of names and passwords. With none, no password is asked.
+	// UsersFile is a YAML file of names and passwords that only its owner can read. With
+	// none, no password is asked. Windows cannot have one: who reads a file is not known.
 	UsersFile string `yaml:"users_file"`
 	// Cameras are the cameras by name, the first part of their channels' addresses.
 	Cameras map[string]CameraConfig `yaml:"cameras"`
@@ -47,6 +52,10 @@ type Capture struct {
 	Device string `yaml:"device"`
 	Size   Size   `yaml:"size"`
 	FPS    int    `yaml:"fps"`
+}
+
+func (c Capture) source() capture.Source {
+	return capture.Source{Device: c.Device, Width: c.Size.Width, Height: c.Size.Height, FPS: c.FPS}
 }
 
 // Channel is one way to watch a camera.
@@ -82,10 +91,18 @@ func readYAML(path string, into any) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	return decode(f, into)
+}
+
+// decode reads the file's only document.
+func decode(f *os.File, into any) error {
 	d := yaml.NewDecoder(f)
 	d.KnownFields(true)
 	if err := d.Decode(into); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return fmt.Errorf("%s: %w", f.Name(), err)
+	}
+	if err := d.Decode(new(yaml.Node)); err != io.EOF {
+		return fmt.Errorf("%s: want one YAML document and nothing after it", f.Name())
 	}
 	return nil
 }
@@ -96,6 +113,8 @@ var transports = []string{"tcp", "udp", "multicast"}
 
 // complete fills what the configuration leaves unsaid and refuses what cannot work.
 func (c Config) complete() (Config, error) {
+	// The caller may change its own while the server runs.
+	c.Transports = slices.Clone(c.Transports)
 	if len(c.Transports) == 0 {
 		c.Transports = []string{"tcp", "udp"}
 	}
@@ -121,8 +140,13 @@ func checkListen(listen string) error {
 	if err != nil {
 		return fmt.Errorf("listen %q, want this computer's IP address and a port", listen)
 	}
-	if at.Addr().IsUnspecified() {
+	// An IPv4 address written as IPv6, or one with a zone, may be every address too.
+	addr := at.Addr().Unmap().WithZone("")
+	if addr.IsUnspecified() {
 		return fmt.Errorf("listen %q is every address, want one", listen)
+	}
+	if addr.IsMulticast() || at.Port() == 0 {
+		return fmt.Errorf("listen %q, want an address of this computer and a port that is not 0", listen)
 	}
 	return nil
 }
@@ -140,15 +164,25 @@ func (c Config) checkTransports() error {
 	if slices.Contains(c.Transports, "multicast") != (c.Multicast != "") {
 		return errors.New("the multicast transport and the multicast range go together")
 	}
-	return checkMulticast(c.Multicast)
+	return c.checkMulticast()
 }
 
-func checkMulticast(to string) error {
-	if to == "" {
+// checkMulticast refuses a range with addresses that are not multicast, and one with fewer
+// than channels: two on the same address would reach their viewers mixed.
+func (c Config) checkMulticast() error {
+	if c.Multicast == "" {
 		return nil
 	}
-	if network, err := netip.ParsePrefix(to); err != nil || !network.Addr().IsMulticast() {
-		return fmt.Errorf("multicast %q, want a range as 239.1.1.0/24", to)
+	to, err := netip.ParsePrefix(c.Multicast)
+	if err != nil || !to.Addr().Is4() || !to.Addr().IsMulticast() || to.Bits() < 4 {
+		return fmt.Errorf("multicast %q, want a range as 239.1.1.0/24", c.Multicast)
+	}
+	channels := 0
+	for _, camera := range c.Cameras {
+		channels += len(camera.Channels)
+	}
+	if room := 1 << (32 - to.Bits()); channels > room {
+		return fmt.Errorf("multicast %q has %d addresses for %d channels", c.Multicast, room, channels)
 	}
 	return nil
 }
@@ -163,20 +197,20 @@ func checkName(name string) error {
 }
 
 func (c CameraConfig) check() error {
-	if c.Capture.Device == "" || c.Capture.Size.Width <= 0 || c.Capture.Size.Height <= 0 || c.Capture.FPS <= 0 {
-		return errors.New("capture needs device, size and fps")
+	if err := c.Capture.source().Check(); err != nil {
+		return err
 	}
 	for name, channel := range c.Channels {
-		if err := errors.Join(checkName(name), channel.check()); err != nil {
+		if err := errors.Join(checkName(name), channel.check(c.Capture.Size)); err != nil {
 			return fmt.Errorf("channel %q: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func (c Channel) check() error {
+func (c Channel) check(camera Size) error {
 	if c.Format != "jpeg" {
 		return fmt.Errorf("format %q, want jpeg", c.Format)
 	}
-	return nil
+	return jpegrtp.CheckSize(camera.Width, camera.Height)
 }

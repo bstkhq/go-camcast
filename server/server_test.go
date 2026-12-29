@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -255,6 +256,9 @@ func TestTheProgramHasItsPicturesWithoutRTSP(t *testing.T) {
 
 func TestAPasswordIsAskedOnlyWithUsers(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("there are no users files on Windows")
+	}
 	c := config(t, picture(t, 320, 240))
 	c.UsersFile = filepath.Join(t.TempDir(), "users.yml")
 	if err := os.WriteFile(c.UsersFile, []byte("ana: right\n"), 0o600); err != nil {
