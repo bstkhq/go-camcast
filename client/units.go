@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/bits"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
@@ -159,30 +158,6 @@ func (k *known) units() [][]byte {
 		out = append(out, p.unit)
 	}
 	return out
-}
-
-// proven are the parameters that a whole picture was read with, and those of the description.
-// Others that come on their own may be a damaged part of a picture.
-type proven struct {
-	mu    sync.Mutex
-	known known
-}
-
-func (p *proven) add(worked known) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, one := range worked {
-		p.known.put(one)
-	}
-}
-
-func (p *proven) has(all known) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return !slices.ContainsFunc(all, func(one parameters) bool {
-		at := p.known.find(one.kind, one.id)
-		return at < 0 || !bytes.Equal(p.known[at].unit, one.unit)
-	})
 }
 
 var syntax264 = syntax{

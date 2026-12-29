@@ -17,15 +17,19 @@ func names(q *queue) (out string) {
 
 func TestTheDoubtsOfAPictureThatIsDroppedGoWithTheNextWholeOne(t *testing.T) {
 	q := newQueue("h264")
-	whole := func(doubts int) compressed {
-		return compressed{arrived: arrived{data: []byte("A"), whole: true, doubts: doubts}}
+	whole := func(id uint32, content byte, times int) compressed {
+		of := doubts{{parameters{kind: 8, id: id, unit: []byte{0x68, content}}, times}}
+		return compressed{arrived: arrived{data: []byte("A"), whole: true, doubts: of}}
 	}
-	for range q.room {
-		q.push(whole(1))
+	q.push(whole(0, 1, 3)) // Others take their place later.
+	for range q.room - 1 {
+		q.push(whole(0, 2, 1))
 	}
-	q.push(compressed{arrived: arrived{data: []byte("b")}})
-	q.push(whole(2))
-	if p, ok := q.pop(); !ok || p.doubts != q.room+2 {
+	if skipped := q.push(compressed{arrived: arrived{data: []byte("b")}}); skipped != q.room+1+3 {
+		t.Errorf("%d skipped, want the %d that waited, the last one and three doubts", skipped, q.room)
+	}
+	q.push(whole(1, 1, 2))
+	if p, ok := q.pop(); !ok || p.doubts.total() != q.room-1+2 {
 		t.Errorf("%+v, want the doubts of all", p)
 	}
 }

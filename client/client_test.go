@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -269,6 +270,15 @@ func (o *other) read(t *testing.T, codec string) format.Format {
 	return f
 }
 
+// parameters are those of the description.
+func (o *other) parameters() [][]byte {
+	if f, ok := o.media.Formats[0].(*format.H264); ok {
+		return [][]byte{f.SPS, f.PPS}
+	}
+	f := o.media.Formats[0].(*format.H265)
+	return [][]byte{f.VPS, f.SPS, f.PPS}
+}
+
 // send sends pictures without end, at 50 a second. Change may do anything to the packets of
 // each one, or return none of them.
 // It returns when the first one was captured.
@@ -408,7 +418,7 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 	for name, c := range map[string]struct {
 		codec             string
 		bad               func() []byte
-		order             []int // The pictures sent, -1 for the parameters, and others that nobody can read.
+		order             []int // The pictures sent, -1 for the parameters, and others below.
 		pictures, skipped uint64
 	}{
 		"h264 before one that needs others": {"h264", bad4, []int{0, -1, 2, 0, 0}, 3, 2},
@@ -418,6 +428,12 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 		"h265 before another broken one":    {"h265", bad5, []int{0, -1, -3, 0, 0}, 3, 2},
 		"h264 before one without its start": {"h264", bad4, []int{0, -1, -4, 0, 0}, 3, 2},
 		"h264 before a whole one cut":       {"h264", bad4, []int{0, -1, -5, 0, 0}, 3, 2},
+		"h264 before good ones":             {"h264", bad4, []int{0, -1, -7, 0, 0}, 3, 1},
+		"h265 before good ones":             {"h265", bad5, []int{0, -1, -7, 0, 0}, 3, 1},
+		"h264 before one with good ones":    {"h264", bad4, []int{0, -1, -6, 0, 0}, 4, 1},
+		"h265 before one with good ones":    {"h265", bad5, []int{0, -1, -6, 0, 0}, 4, 1},
+		"h264 good ones and one in need":    {"h264", bad4, []int{0, -1, -7, 2, 0}, 2, 2},
+		"h264 a cut one and good ones":      {"h264", bad4, []int{0, -1, -5, -6, 0}, 3, 2},
 		"h264 twice":                        {"h264", bad4, []int{0, -1, 0, -1, 2, 0}, 3, 3},
 		"h265 twice":                        {"h265", bad5, []int{0, -1, 0, -1, 2, 0}, 3, 3},
 	} {
@@ -426,7 +442,7 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 			address, camera := serveOther(t, c.codec)
 			watcher := watch(t, address, client.TCP)
 			wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
-			shades := camera.sent
+			shades, good := camera.sent, camera.parameters()
 			camera.sent = nil
 			for _, i := range c.order {
 				switch i {
@@ -438,6 +454,10 @@ func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
 					camera.sent = append(camera.sent, [][]byte{{0x60, 1, 0, 9, 1}})
 				case -4:
 					camera.sent = append(camera.sent, [][]byte{{0x41, 0x48, 2}})
+				case -6:
+					camera.sent = append(camera.sent, slices.Concat(good, shades[0]))
+				case -7:
+					camera.sent = append(camera.sent, good)
 				case -5:
 					camera.sent = append(camera.sent, [][]byte{shades[0][0][:len(shades[0][0])/2]})
 				default:

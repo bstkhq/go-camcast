@@ -25,7 +25,7 @@ type queue struct {
 	mu      sync.Mutex
 	waiting []compressed
 	lost    bool
-	doubts  int // Those of the whole pictures that were dropped.
+	doubts  doubts // Those of the whole pictures that were dropped.
 }
 
 func newQueue(codec video.Codec) *queue {
@@ -46,17 +46,13 @@ func signal(to chan struct{}) {
 // add takes a picture as it came and returns how many are skipped, that one or others.
 func (q *queue) add(p arrived, captured time.Time) (skipped int) {
 	signal(q.came)
-	if p.missing || p.data == nil {
+	if p.missing || p.data == nil || p.bad > 0 {
 		q.broken()
 	}
 	if p.data == nil {
-		return 1
+		return p.bad + 1
 	}
-	skipped = q.push(compressed{p, captured})
-	if !p.whole {
-		skipped += p.doubts // They were pictures.
-	}
-	return skipped
+	return p.bad + q.push(compressed{p, captured})
 }
 
 // push adds a picture and returns how many are skipped for it.
@@ -69,9 +65,7 @@ func (q *queue) push(p compressed) (skipped int) {
 	if len(q.waiting) >= q.room {
 		skipped = len(q.waiting)
 		for _, dropped := range q.waiting {
-			if dropped.whole {
-				q.doubts += dropped.doubts
-			}
+			skipped += q.doubts.add(dropped.doubts...)
 		}
 		clear(q.waiting) // The room goes on, and must not keep them.
 		q.waiting = q.waiting[:0]
@@ -81,7 +75,8 @@ func (q *queue) push(p compressed) (skipped int) {
 		}
 	}
 	if p.whole {
-		p.doubts, q.doubts = p.doubts+q.doubts, 0
+		skipped += q.doubts.add(p.doubts...)
+		p.doubts, q.doubts = q.doubts, nil
 	}
 	q.lost = false
 	q.waiting = append(q.waiting, p)

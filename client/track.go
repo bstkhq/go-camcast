@@ -40,7 +40,8 @@ type between struct {
 	// parameters are all those known by then. They are for a whole picture. If the next one
 	// is not, they were a damaged part of another.
 	parameters known
-	doubts     int // How many times some that are not proven came.
+	doubts     doubts
+	bad        int // Pictures that were taken for parameters, not counted yet.
 }
 
 // unpack takes a packet, and gives the units of a picture with its last one.
@@ -58,10 +59,11 @@ type arrived struct {
 	data []byte // As FFmpeg reads it, or nil if it is broken.
 	// parameters are what to read it with: the newest for a whole picture, or those that came
 	// with one that is not.
-	parameters []byte
+	parameters known
 	whole      bool   // It needs no other picture.
 	names      known  // The parameters that a whole one says it needs.
-	doubts     int    // The pictures before it that were taken for parameters, if these are bad.
+	doubts     doubts // For the reader of a whole one to tell.
+	bad        int    // The pictures before it that were taken for parameters.
 	missing    bool   // Something was lost before it.
 	at         uint32 // Its timestamp.
 }
@@ -111,6 +113,7 @@ func (t *track) end(out []arrived) []arrived {
 // broken adds a picture that cannot be read. The parameters before it are still for the next
 // whole one.
 func (t *track) broken(out []arrived, picture arrived, before between) []arrived {
+	picture.bad = before.bad
 	t.between = between{parameters: before.parameters, doubts: before.doubts}
 	return append(out, picture)
 }
@@ -125,11 +128,13 @@ func (t *track) sort(out []arrived, picture arrived, before between, units [][]b
 	if !t.syntax.intact(units[first:]) {
 		return t.broken(out, picture, before)
 	}
-	picture.whole, picture.doubts = t.syntax.is(units[first], t.syntax.whole), before.doubts
-	if !picture.whole && before.doubts > 0 {
-		picture.missing, before = true, between{parameters: t.parameters}
+	picture.whole = t.syntax.is(units[first], t.syntax.whole)
+	if !picture.whole && len(before.doubts) > 0 {
+		before = between{parameters: t.parameters, bad: before.bad + before.doubts.total()}
 	}
 	taken, rest := before.parameters.learn(t.syntax, units)
+	picture.bad = before.bad + before.doubts.replace(taken)
+	picture.doubts = before.doubts
 	t.parameters = before.parameters
 	t.between.parameters = t.parameters
 	picture.data = join(append(before.units, rest...))
@@ -137,21 +142,23 @@ func (t *track) sort(out []arrived, picture arrived, before between, units [][]b
 		taken = t.parameters
 		picture.names = t.parameters.chain(t.syntax.names(units[first]))
 	}
-	picture.parameters = join(taken.units())
+	picture.parameters = taken
 	return append(out, picture)
 }
 
 // wait keeps units without a picture for the next one, or gives a broken picture if they are
 // not what may come so.
 func (t *track) wait(out []arrived, picture arrived, before between, units [][]byte) []arrived {
-	taken, rest := before.parameters.learn(t.syntax, units)
+	parameters := before.parameters
+	taken, rest := parameters.learn(t.syntax, units)
 	if slices.ContainsFunc(rest, func(unit []byte) bool { return !t.syntax.sound(unit, t.syntax.before) }) {
 		return t.broken(out, picture, before)
 	}
-	if !t.proven.has(taken) {
-		before.doubts++
+	before.bad += before.doubts.replace(taken)
+	if others := t.proven.others(taken); len(others) > 0 {
+		before.doubts.add(doubt{others[0], 1})
 	}
-	before.units = append(before.units, rest...)
+	before.parameters, before.units = parameters, append(before.units, rest...)
 	t.between, t.missing = before, picture.missing
 	return out
 }

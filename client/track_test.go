@@ -198,7 +198,7 @@ func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
 		}
 	}
 	got := track.add(packet(3, true, slices264[0][0]))
-	if len(got) != 1 || !got[0].whole || !bytes.Contains(got[0].parameters, sequence1) || !bytes.Contains(got[0].data, comment) {
+	if len(got) != 1 || !got[0].whole || !bytes.Contains(join(got[0].parameters.units()), sequence1) || !bytes.Contains(got[0].data, comment) {
 		t.Errorf("%+v, want a whole picture with what came before it", got)
 	}
 }
@@ -342,7 +342,7 @@ func TestTheNewestParametersGoWithEachWholePicture(t *testing.T) {
 		for j, unit := range units {
 			got = append(got, track.add(packet(i, j == len(units)-1, unit))...)
 		}
-		if want := join(c.want); len(got) != 1 || !got[0].whole || !bytes.Equal(got[0].parameters, want) {
+		if want := join(c.want); len(got) != 1 || !got[0].whole || !bytes.Equal(join(got[0].parameters.units()), want) {
 			t.Errorf("picture %d: %+v, want one with %x", i, got, want)
 		}
 	}
@@ -367,9 +367,8 @@ func TestParametersOnTheirOwnAreForAWholePictureUntilOneProvesThem(t *testing.T)
 		broken := 0
 		for i, unit := range c.units {
 			for _, p := range track.add(packet(i, true, unit)) {
-				if !p.whole {
-					broken += p.doubts
-				} else if c.reads {
+				broken += p.bad
+				if p.whole && c.reads {
 					track.proven.add(p.names)
 				}
 				got = append(got, see([]arrived{p}, q)...)
@@ -390,8 +389,8 @@ func TestNothingIsKeptForEachOfManyParameters(t *testing.T) {
 			t.Fatalf("%+v of no picture", got)
 		}
 	}
-	if kept := len(track.between.units) + len(track.between.parameters); kept > 2 {
-		t.Errorf("%d units are kept, want 2", kept)
+	if kept := len(track.between.units) + len(track.between.parameters) + len(track.between.doubts); kept > 4 {
+		t.Errorf("%d units are kept, want 2, and two doubts", kept)
 	}
 	got := track.add(packet(times+1, true, slices264[1][0]))
 	if len(got) != 1 || q.add(got[0], time.Time{}) != times+2 {

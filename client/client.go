@@ -224,7 +224,7 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	}
 	defer decoder.Close()
 	pictures := newQueue(t.codec)
-	described := join(t.parameters.units())
+	described := t.parameters
 	conn.OnPacketsLost = func(lost uint64) {
 		c.count(func(s *Stats) { s.LostPackets += lost })
 		t.lost()
@@ -283,33 +283,37 @@ func (c *Client) paint(decoder *reader, pictures *queue) {
 // of the description until some have.
 type reader struct {
 	*video.Decoder
-	good   []byte
+	good   known
 	proven *proven
 	skip   func(pictures int)
-	doubts int // Those of the whole pictures since the last one that could be read.
+	doubts doubts // Those of the whole pictures since the last one that could be read.
 }
 
 // read decodes a picture. A whole one that cannot be read with the newest parameters is read
 // with the last ones that could, as those may have come damaged.
 func (r *reader) read(p compressed) (*image.RGBA, time.Time, error) {
-	picture, captured, err := r.Decode(slices.Concat(p.parameters, p.data), p.captured)
+	picture, captured, err := r.with(p.parameters, p)
 	if !p.whole {
 		return picture, captured, err
 	}
-	r.doubts += p.doubts
+	r.skip(r.doubts.add(p.doubts...) + r.doubts.replace(p.parameters))
 	if err == nil {
-		r.good, r.doubts = p.parameters, 0
+		r.good, r.doubts = p.parameters, nil
 		r.proven.add(p.names)
 		return picture, captured, nil
 	}
-	if bytes.Equal(p.parameters, r.good) {
+	if slices.EqualFunc(p.parameters, r.good, func(a, b parameters) bool { return bytes.Equal(a.unit, b.unit) }) {
 		return picture, captured, err
 	}
-	if picture, captured, err = r.Decode(slices.Concat(r.good, p.data), p.captured); err == nil {
-		r.skip(r.doubts) // They were pictures.
-		r.doubts = 0
+	if picture, captured, err = r.with(r.good, p); err == nil {
+		r.skip(r.doubts.total())
+		r.doubts = nil
 	}
 	return picture, captured, err
+}
+
+func (r *reader) with(parameters known, p compressed) (*image.RGBA, time.Time, error) {
+	return r.Decode(slices.Concat(join(parameters.units()), p.data), p.captured)
 }
 
 func (c *Client) show(painted *image.RGBA, captured time.Time) {
