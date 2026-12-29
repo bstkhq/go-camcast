@@ -235,8 +235,8 @@ func TestAPartOfAPictureDamagedInItsMiddleBreaksIt(t *testing.T) {
 		heads  []byte // What the first byte of a part may turn into.
 		after  [][]byte
 	}{
-		"h264": {track264(t), slices264[1], []byte{0x06, 0x47, 0x48, 0x49, 0x0a, 0x0c, 0x4e, 0x58}, [][]byte{{12, 0xff, 0x80}, {10}}},
-		"h265": {track265(t), slices265[1], []byte{64, 66, 68, 70, 72, 76, 78, 80, 96}, [][]byte{{80, 1, 5, 1, 7, 0x80}, {72, 1}}},
+		"h264": {track264(t), slices264[1], []byte{0x06, 0x47, 0x48, 0x49, 0x0a, 0x0c, 0x4e, 0x58, 0xc1, 0x01, 0x42, 0x45}, [][]byte{{12, 0xff, 0x80}, {10}}},
+		"h265": {track265(t), slices265[1], []byte{64, 66, 68, 70, 72, 76, 78, 80, 96, 0x82, 0x00, 0x26}, [][]byte{{80, 1, 5, 1, 7, 0x80}, {72, 1}}},
 	} {
 		add := func(i int, units ...[]byte) []arrived {
 			var got []arrived
@@ -258,6 +258,55 @@ func TestAPartOfAPictureDamagedInItsMiddleBreaksIt(t *testing.T) {
 		if got := add(101, append([][]byte{one, c.after[0], two, three}, c.after...)...); len(got) != 1 || got[0].data == nil {
 			t.Errorf("%s: a picture with what may come after a part is broken", name)
 		}
+	}
+}
+
+func TestAPartWithoutItsEndBreaksThePicture(t *testing.T) {
+	head4, head5 := []byte{0x5c}, []byte{0x62, 1}
+	for name, c := range map[string]struct {
+		track  *track
+		slices [][]byte
+		head   []byte // That of a packet with a piece of a slice.
+		kind   byte
+	}{
+		"h264": {track264(t), slices264[1], head4, 1},
+		"h265": {track265(t), slices265[1], head5, 1},
+	} {
+		piece := func(flags byte) []byte { return append(slices.Clone(c.head), flags|c.kind, 0x48, 7) }
+		one, two, three := c.slices[0], c.slices[1], c.slices[2]
+		for i, x := range []struct {
+			payloads [][]byte
+			good     bool
+		}{
+			{[][]byte{one, piece(0x80), piece(0), piece(0x40), three}, true},
+			{[][]byte{one, piece(0xc0), three}, name == "h264"}, // Some cameras send a small slice so.
+			{[][]byte{one, piece(0x80), three}, false},
+			{[][]byte{one, piece(0x80), piece(0), three}, false},
+			{[][]byte{one, piece(0x80), piece(0x80), piece(0x40), three}, false},
+			{[][]byte{one, piece(0x40), three}, false},
+			{[][]byte{one, two, piece(0x80)}, false},
+		} {
+			var got []arrived
+			for j, payload := range x.payloads {
+				p := packet(i, j == len(x.payloads)-1, payload)
+				p.SequenceNumber = uint16(j)
+				got = append(got, c.track.add(p)...)
+			}
+			if len(got) != 1 || (got[0].data != nil) != x.good {
+				t.Errorf("%s %d: %+v, want one picture, good: %v", name, i, got, x.good)
+			}
+		}
+	}
+}
+
+func TestTheTwoFieldsOfAPictureMayBeOfDifferentKinds(t *testing.T) {
+	track := track264(t)
+	var got []arrived
+	for i, unit := range [][]byte{slices264[0][0], slices264[0][1], slices264[1][0], slices264[1][1]} {
+		got = append(got, track.add(packet(0, i == 3, unit))...)
+	}
+	if len(got) != 1 || got[0].data == nil || !got[0].whole {
+		t.Errorf("%+v, want one whole picture", got)
 	}
 }
 
@@ -289,16 +338,36 @@ func TestTheNewestParametersGoWithEachWholePicture(t *testing.T) {
 	}
 }
 
-func TestNewParametersAreForAWholePicture(t *testing.T) {
-	track, q := track264(t), newQueue("h264")
-	var got []uint32
-	// They come twice, on their own. What needs others is not seen after the first time, as
-	// they may have been a damaged part of a picture.
-	for i, unit := range [][]byte{sequence1, picture1, slices264[0][0], picture1, slices264[1][0], picture2, slices264[1][0], slices264[0][0]} {
-		got = append(got, see(track.add(packet(i, true, unit)), q)...)
-	}
-	if fmt.Sprint(got) != "[2 4 7]" {
-		t.Errorf("sees %v, want [2 4 7]", got)
+func TestParametersOnTheirOwnAreForAWholePictureUntilOneProvesThem(t *testing.T) {
+	whole := unit("658880")
+	// Some that no picture names.
+	unused := unit("687c")
+	for name, c := range map[string]struct {
+		units  [][]byte
+		reads  bool // A whole picture can be read with what came.
+		want   string
+		broken int
+	}{
+		"good":   {[][]byte{sequence1, picture1, whole, picture1, slices264[1][0], picture2, slices264[1][0], whole}, true, "[2 4 7]", 1},
+		"bad":    {[][]byte{sequence1, picture1, whole, picture1, slices264[1][0], whole, slices264[1][0]}, false, "[2 5 6]", 1},
+		"unused": {[][]byte{sequence1, picture1, unused, whole, unused, slices264[1][0], whole}, true, "[3 6]", 1},
+	} {
+		track, q := track264(t), newQueue("h264")
+		var got []uint32
+		broken := 0
+		for i, unit := range c.units {
+			for _, p := range track.add(packet(i, true, unit)) {
+				if p.data == nil {
+					broken++
+				} else if c.reads {
+					track.proven.add(p.names)
+				}
+				got = append(got, see([]arrived{p}, q)...)
+			}
+		}
+		if fmt.Sprint(got) != c.want || broken != c.broken {
+			t.Errorf("%s: sees %v and %d broken, want %s and %d", name, got, broken, c.want, c.broken)
+		}
 	}
 }
 

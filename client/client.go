@@ -243,7 +243,7 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	log.Info("watching", "format", t.codec)
 	ended := make(chan error, 1)
 	go func() { ended <- conn.Wait() }()
-	return c.decode(ctx, &reader{decoder, described}, pictures, ended)
+	return c.decode(ctx, &reader{decoder, described, &t.proven, c.skip}, pictures, ended)
 }
 
 // decode makes pictures ready until the connection ends or nothing comes.
@@ -283,7 +283,9 @@ func (c *Client) paint(decoder *reader, pictures *queue) {
 // of the description until some have.
 type reader struct {
 	*video.Decoder
-	good []byte
+	good   []byte
+	proven *proven
+	skip   func(pictures int)
 }
 
 // read decodes a picture. A whole one that cannot be read with the newest parameters is read
@@ -295,8 +297,14 @@ func (r *reader) read(p compressed) (*image.RGBA, time.Time, error) {
 	}
 	if err == nil {
 		r.good = p.parameters
-	} else if !bytes.Equal(p.parameters, r.good) {
-		return r.Decode(slices.Concat(r.good, p.data), p.captured)
+		r.proven.add(p.names)
+		return picture, captured, nil
+	}
+	if bytes.Equal(p.parameters, r.good) {
+		return picture, captured, err
+	}
+	if picture, captured, err = r.Decode(slices.Concat(r.good, p.data), p.captured); err == nil {
+		r.skip(p.doubts) // They were pictures.
 	}
 	return picture, captured, err
 }

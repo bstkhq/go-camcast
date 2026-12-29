@@ -5,16 +5,24 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/bits"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
+	"github.com/pion/rtp"
 )
 
 // syntax is how a codec tells its units apart. That of JPEG is empty.
 type syntax struct {
+	// kind is above all those there are for a unit that says it is damaged.
 	kind func(unit []byte) byte
-	head int // The bytes before the unit's own.
+	head int  // The bytes before the unit's own.
+	part byte // The kind of the packets with a part of a unit.
+	// alike reports whether two slices can be of one picture.
+	alike func(a, b []byte) bool
+	// names gives the parameters that a slice of a whole picture names, by kind and id.
+	names func(slice []byte) (kind byte, id uint32)
 	// The first and the last kind of the parts of a picture, and of those that need no other.
 	slice, whole [2]byte
 	// parameters read each kind of them.
@@ -54,12 +62,41 @@ func (s syntax) sound(unit []byte, some checks) bool {
 // intact reports whether nothing in a picture looks damaged, given its units from the first
 // slice on.
 func (s syntax) intact(units [][]byte) bool {
+	last := units[0]
 	for _, unit := range units[1:] {
-		if !s.is(unit, s.slice) && !s.sound(unit, s.after) {
+		if !s.is(unit, s.slice) {
+			if !s.sound(unit, s.after) {
+				return false
+			}
+			continue
+		}
+		// The two fields of a picture may be of different kinds.
+		if !s.begins(unit) && !s.alike(last, unit) {
 			return false
 		}
+		last = unit
 	}
 	return s.begins(units[0])
+}
+
+// entire reports whether some packets have all the parts of each unit in them, and none says
+// that it is damaged.
+func (s syntax) entire(packets []*rtp.Packet) bool {
+	open := false
+	for _, p := range packets {
+		if len(p.Payload) == 0 || p.Payload[0]&0x80 != 0 {
+			return false
+		}
+		begins, ends := true, true
+		if s.kind(p.Payload) == s.part && len(p.Payload) > s.head {
+			begins, ends = p.Payload[s.head]&0x80 != 0, p.Payload[s.head]&0x40 != 0
+		}
+		if begins == open {
+			return false
+		}
+		open = !ends
+	}
+	return !open
 }
 
 // longest is more bytes than parameters have.
@@ -68,22 +105,29 @@ const longest = 4096
 // known are the newest parameters that came, each kind before those that need it.
 type known []parameters
 
-// learn takes the parameters among some units that can be used. It returns the other units,
-// and whether any of those was new.
-func (k *known) learn(s syntax, units [][]byte) (rest [][]byte, news bool) {
+// learn takes the parameters among some units that can be used. It returns them, and the other
+// units.
+func (k *known) learn(s syntax, units [][]byte) (taken known, rest [][]byte) {
 	*k = slices.Clone(*k) // Others may have it.
 	for _, unit := range units {
-		if p, ok := k.read(s, unit); !ok {
-			rest = append(rest, unit)
-		} else if at := k.find(p.kind, p.id); at < 0 {
-			*k, news = append(*k, p), true
+		if p, ok := k.read(s, unit); ok {
+			k.put(p)
+			taken.put(p)
 		} else {
-			news = news || !bytes.Equal((*k)[at].unit, unit)
-			(*k)[at] = p
+			rest = append(rest, unit)
 		}
 	}
+	return taken, rest
+}
+
+// put adds parameters, in the place of the ones that they replace.
+func (k *known) put(p parameters) {
+	if at := k.find(p.kind, p.id); at >= 0 {
+		(*k)[at] = p
+		return
+	}
+	*k = append(*k, p)
 	slices.SortStableFunc(*k, func(a, b parameters) int { return cmp.Compare(a.kind, b.kind) })
-	return rest, news
 }
 
 // read reads parameters, which can be used if those that they need are known.
@@ -95,6 +139,14 @@ func (k *known) read(s syntax, unit []byte) (parameters, bool) {
 	p, ok := read(unit)
 	p.kind, p.unit = s.kind(unit), unit
 	return p, ok && (p.needs == 0 || k.find(p.needs, p.of) >= 0)
+}
+
+// chain gives the parameters of a kind and id, and those that they need.
+func (k *known) chain(kind byte, id uint32) (out known) {
+	for at := k.find(kind, id); at >= 0; at = k.find((*k)[at].needs, (*k)[at].of) {
+		out.put((*k)[at])
+	}
+	return out
 }
 
 func (k *known) find(kind byte, id uint32) int {
@@ -109,8 +161,33 @@ func (k *known) units() [][]byte {
 	return out
 }
 
+// proven are the parameters that a whole picture was read with, and those of the description.
+// Others that come on their own may be a damaged part of a picture.
+type proven struct {
+	mu    sync.Mutex
+	known known
+}
+
+func (p *proven) add(worked known) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, one := range worked {
+		p.known.put(one)
+	}
+}
+
+func (p *proven) has(all known) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !slices.ContainsFunc(all, func(one parameters) bool {
+		at := p.known.find(one.kind, one.id)
+		return at < 0 || !bytes.Equal(p.known[at].unit, one.unit)
+	})
+}
+
 var syntax264 = syntax{
-	kind: func(unit []byte) byte { return unit[0] & 31 }, head: 1,
+	kind: func(unit []byte) byte { return unit[0] & 0x9f }, head: 1, part: 28,
+	alike: alike264, names: names264,
 	slice: [2]byte{1, 5}, whole: [2]byte{5, 5},
 	parameters: map[byte]func([]byte) (parameters, bool){7: sequence264, 8: picture264},
 	before:     checks{6: comments, 9: delimiter, 10: nothing, 11: nothing, 12: filling},
@@ -118,11 +195,41 @@ var syntax264 = syntax{
 }
 
 var syntax265 = syntax{
-	kind: func(unit []byte) byte { return unit[0] >> 1 & 63 }, head: 2,
+	kind: func(unit []byte) byte { return unit[0] >> 1 }, head: 2, part: 49,
+	alike: alike265, names: names265,
 	slice: [2]byte{0, 31}, whole: [2]byte{16, 21},
 	parameters: map[byte]func([]byte) (parameters, bool){32: video265, 33: sequence265, 34: picture265},
 	before:     checks{35 << 1: delimiter, 36 << 1: nothing, 37 << 1: nothing, 38 << 1: filling, 39 << 1: comments, 40 << 1: comments},
 	after:      checks{36 << 1: nothing, 37 << 1: nothing, 38 << 1: filling, 39 << 1: comments, 40 << 1: comments},
+}
+
+// alike264 compares the kind, and whether other pictures need it.
+func alike264(a, b []byte) bool {
+	return a[0]&31 == b[0]&31 && (a[0]&0x60 == 0) == (b[0]&0x60 == 0)
+}
+
+func alike265(a, b []byte) bool { return bytes.Equal(a[:min(2, len(a))], b[:min(2, len(b))]) }
+
+// names264 reads what comes after the slice's place and its type.
+func names264(slice []byte) (kind byte, id uint32) {
+	body, at := h264.EmulationPreventionRemove(slice[1:min(len(slice), 32)]), 0
+	for range 3 {
+		var err error
+		if id, err = bits.ReadGolombUnsigned(body, &at); err != nil {
+			return 0, 0
+		}
+	}
+	return 8, id
+}
+
+// names265 reads what comes after two bits: one of the first slice, and one of whole pictures.
+func names265(slice []byte) (kind byte, id uint32) {
+	at := 2
+	id, err := bits.ReadGolombUnsigned(slice[2:min(len(slice), 32)], &at)
+	if err != nil {
+		return 0, 0
+	}
+	return 34, id
 }
 
 func sequence264(unit []byte) (parameters, bool) {
@@ -150,7 +257,7 @@ func sequence265(unit []byte) (parameters, bool) {
 	var p h265.SPS
 	err := p.Unmarshal(unit)
 	// FFmpeg reads all that this reader does not.
-	return parameters{id: uint32(p.ID)}, err == nil || strings.HasSuffix(err.Error(), "not supported yet")
+	return parameters{id: uint32(p.ID), of: uint32(p.VPSID), needs: 32}, err == nil || strings.HasSuffix(err.Error(), "not supported yet")
 }
 
 func picture265(unit []byte) (parameters, bool) {

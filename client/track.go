@@ -27,6 +27,7 @@ type track struct {
 	syntax   syntax
 	// parameters go before each whole picture, for the servers that do not send them with it.
 	parameters known
+	proven     proven
 
 	open    gathered
 	missing bool // Packets were lost since the last picture ended.
@@ -39,7 +40,8 @@ type between struct {
 	// parameters are all those known by then. They are for a whole picture. If the next one
 	// is not, they were a damaged part of another.
 	parameters known
-	news       bool // Some are new.
+	// doubts are what brought parameters that are not proven.
+	doubts []arrived
 }
 
 // unpack takes a packet, and gives the units of a picture with its last one.
@@ -55,9 +57,12 @@ type gathered struct {
 // arrived is a picture that ended.
 type arrived struct {
 	data []byte // As FFmpeg reads it, or nil if it is broken.
-	// parameters are what to read it with: the newest, for a whole picture or if they changed.
+	// parameters are what to read it with: the newest for a whole picture, or those that came
+	// with one that is not.
 	parameters []byte
 	whole      bool   // It needs no other picture.
+	names      known  // The parameters that a whole one says it needs.
+	doubts     int    // The pictures before it that were parameters, if these are any good.
 	missing    bool   // Something was lost before it.
 	at         uint32 // Its timestamp.
 }
@@ -115,28 +120,35 @@ func (t *track) sort(out []arrived, picture arrived, before between, units [][]b
 		return append(out, picture)
 	}
 	picture.whole = t.syntax.is(units[first], t.syntax.whole)
-	if !picture.whole && before.news {
-		picture.missing, before = true, between{parameters: t.parameters}
+	if !picture.whole && len(before.doubts) > 0 {
+		out = append(out, before.doubts...)
+		before = between{parameters: t.parameters}
 	}
-	rest, news := before.parameters.learn(t.syntax, units)
+	taken, rest := before.parameters.learn(t.syntax, units)
 	t.parameters = before.parameters
 	t.between.parameters = t.parameters
 	picture.data = join(append(before.units, rest...))
-	if picture.whole || news {
-		picture.parameters = join(t.parameters.units())
+	if picture.whole {
+		taken = t.parameters
+		picture.names = t.parameters.chain(t.syntax.names(units[first]))
+		picture.doubts = len(before.doubts)
 	}
+	picture.parameters = join(taken.units())
 	return append(out, picture)
 }
 
 // wait keeps units without a picture for the next one, or gives a broken picture if they are
 // not what may come so.
 func (t *track) wait(out []arrived, picture arrived, before between, units [][]byte) []arrived {
-	rest, news := before.parameters.learn(t.syntax, units)
+	taken, rest := before.parameters.learn(t.syntax, units)
 	if slices.ContainsFunc(rest, func(unit []byte) bool { return !t.syntax.sound(unit, t.syntax.before) }) {
 		return append(out, picture)
 	}
-	t.between = between{append(before.units, rest...), before.parameters, before.news || news}
-	t.missing = picture.missing
+	if !t.proven.has(taken) {
+		before.doubts = append(before.doubts, arrived{missing: picture.missing, at: picture.at})
+	}
+	before.units = append(before.units, rest...)
+	t.between, t.missing = before, picture.missing
 	return out
 }
 
@@ -144,7 +156,7 @@ var errDamaged = errors.New("packets were lost")
 
 // read gives the units of a picture.
 func (t *track) read(g gathered) ([][]byte, error) {
-	if g.damaged {
+	if g.damaged || t.codec != video.JPEG && !t.syntax.entire(g.packets) {
 		return nil, errDamaged
 	}
 	unpack, err := t.unpacker()
@@ -213,8 +225,9 @@ func h265Track(f *format.H265) (*track, error) {
 // unitsTrack is a track of pictures in units, with the parameters of the description.
 func unitsTrack(codec video.Codec, f format.Format, s syntax, unpacker func() (unpack, error), parameters ...[]byte) (*track, error) {
 	t := &track{codec: codec, format: f, syntax: s, unpacker: unpacker}
-	t.parameters.learn(s, present(parameters...))
+	described, _ := t.parameters.learn(s, present(parameters...))
 	t.between.parameters = t.parameters
+	t.proven.add(described)
 	_, err := unpacker()
 	return t, err
 }

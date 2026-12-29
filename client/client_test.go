@@ -399,6 +399,58 @@ func TestABrokenPictureIsSkippedWithThoseThatNeedIt(t *testing.T) {
 	}
 }
 
+func TestBadParametersAreNeverTakenForGoodOnes(t *testing.T) {
+	t.Parallel()
+	bad4 := func() []byte { return []byte{0x68, 0xef} }
+	bad5 := func() []byte {
+		return []byte{0x42, 1, 3, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0x40, 0}
+	}
+	for name, c := range map[string]struct {
+		codec             string
+		bad               func() []byte
+		order             []int // The pictures sent, and -1 for the parameters.
+		pictures, skipped uint64
+	}{
+		"h264 before one that needs others": {"h264", bad4, []int{0, -1, 2, 0, 0}, 3, 2},
+		"h265 before one that needs others": {"h265", bad5, []int{0, -1, 2, 0, 0}, 3, 2},
+		"h264 before a whole one":           {"h264", bad4, []int{0, -1, 0, 1, 0}, 4, 1},
+		"h264 twice":                        {"h264", bad4, []int{0, -1, 0, -1, 2, 0}, 3, 3},
+		"h265 twice":                        {"h265", bad5, []int{0, -1, 0, -1, 2, 0}, 3, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			address, camera := serveOther(t, c.codec)
+			watcher := watch(t, address, client.TCP)
+			wait(t, "the connection", func() bool { return watcher.Stats().Connections == 1 })
+			shades := camera.sent
+			camera.sent = nil
+			for _, i := range c.order {
+				if i < 0 {
+					camera.sent = append(camera.sent, [][]byte{c.bad()})
+				} else {
+					camera.sent = append(camera.sent, shades[i])
+				}
+			}
+			camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+				if i >= len(c.order) {
+					return nil
+				}
+				return packets
+			})
+			wait(t, "all the pictures", func() bool {
+				if p, ok := watcher.Latest(); ok && !shaded(p.Image) {
+					t.Fatalf("picture %d has colour %v, which was not sent", p.Number, p.Image.RGBAAt(160, 90))
+				}
+				stats := watcher.Stats()
+				return stats.Pictures+stats.Skipped >= c.pictures+c.skipped
+			})
+			if stats := watcher.Stats(); stats.Pictures != c.pictures || stats.Skipped != c.skipped {
+				t.Errorf("%+v, want %d pictures and %d skipped", stats, c.pictures, c.skipped)
+			}
+		})
+	}
+}
+
 func TestAPictureHasItsOwnTimeWhenTheNextOneEndsIt(t *testing.T) {
 	t.Parallel()
 	address, camera := serveOther(t, "h264")

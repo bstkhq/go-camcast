@@ -10,10 +10,8 @@ import (
 
 // compressed is a picture on its way to the decoder.
 type compressed struct {
-	data       []byte
-	whole      bool   // It needs no other picture.
-	parameters []byte // What it is read with, or none for those of the picture before.
-	captured   time.Time
+	arrived
+	captured time.Time
 }
 
 // queue holds the pictures the decoder has not taken. Each JPEG is whole, so only the
@@ -53,7 +51,7 @@ func (q *queue) add(p arrived, captured time.Time) (skipped int) {
 	if p.data == nil {
 		return 1
 	}
-	return q.push(compressed{p.data, p.whole, p.parameters, captured})
+	return q.push(compressed{p, captured})
 }
 
 // push adds a picture and returns how many are skipped for it.

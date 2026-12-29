@@ -17,13 +17,13 @@ func names(q *queue) (out string) {
 
 func TestQueueNeverGivesAPictureWithoutTheOnesItNeeds(t *testing.T) {
 	q := newQueue(video.H264)
-	q.push(compressed{data: []byte("a")}) // Before any whole one.
-	q.push(compressed{data: []byte("B"), whole: true})
-	q.push(compressed{data: []byte("c")})
+	q.push(compressed{arrived: arrived{data: []byte("a")}}) // Before any whole one.
+	q.push(compressed{arrived: arrived{data: []byte("B"), whole: true}})
+	q.push(compressed{arrived: arrived{data: []byte("c")}})
 	q.broken()
-	q.push(compressed{data: []byte("d")})
-	q.push(compressed{data: []byte("E"), whole: true})
-	q.push(compressed{data: []byte("f")})
+	q.push(compressed{arrived: arrived{data: []byte("d")}})
+	q.push(compressed{arrived: arrived{data: []byte("E"), whole: true}})
+	q.push(compressed{arrived: arrived{data: []byte("f")}})
 	if got := names(q); got != "BcEf" {
 		t.Errorf("gave %q, want BcEf", got)
 	}
@@ -31,12 +31,12 @@ func TestQueueNeverGivesAPictureWithoutTheOnesItNeeds(t *testing.T) {
 
 func TestQueueOfASlowDecoderStartsAgainAtAWholePicture(t *testing.T) {
 	q := newQueue(video.H264)
-	q.push(compressed{data: []byte("A"), whole: true})
+	q.push(compressed{arrived: arrived{data: []byte("A"), whole: true}})
 	skipped := 0
 	for range 40 {
-		skipped += q.push(compressed{data: []byte("b")})
+		skipped += q.push(compressed{arrived: arrived{data: []byte("b")}})
 	}
-	q.push(compressed{data: []byte("C"), whole: true})
+	q.push(compressed{arrived: arrived{data: []byte("C"), whole: true}})
 	if got := names(q); got != "C" || skipped != 41 {
 		t.Errorf("gave %q and skipped %d, want C and 41", got, skipped)
 	}
@@ -49,7 +49,7 @@ func TestQueueForgetsWhatItSkips(t *testing.T) {
 	for i := range 31 {
 		data := make([]byte, 32<<10)
 		pictures = append(pictures, weak.Make(&data[0]))
-		skipped += q.push(compressed{data: data, whole: i == 0})
+		skipped += q.push(compressed{arrived: arrived{data: data, whole: i == 0}})
 	}
 	if skipped != 31 {
 		t.Fatalf("%d pictures skipped, want the 30 that waited and the one that had no room", skipped)
@@ -60,7 +60,7 @@ func TestQueueForgetsWhatItSkips(t *testing.T) {
 			t.Errorf("picture %d is kept", i)
 		}
 	}
-	q.push(compressed{data: []byte("B"), whole: true})
+	q.push(compressed{arrived: arrived{data: []byte("B"), whole: true}})
 	if got := names(q); got != "B" {
 		t.Errorf("gave %q after that, want B", got)
 	}
@@ -69,7 +69,7 @@ func TestQueueForgetsWhatItSkips(t *testing.T) {
 func TestQueueOfJPEGKeepsOnlyTheNewest(t *testing.T) {
 	q := newQueue(video.JPEG)
 	for _, name := range []string{"A", "B", "C"} {
-		q.push(compressed{data: []byte(name), whole: true})
+		q.push(compressed{arrived: arrived{data: []byte(name), whole: true}})
 	}
 	if got := names(q); got != "C" {
 		t.Errorf("gave %q, want C", got)
@@ -78,11 +78,11 @@ func TestQueueOfJPEGKeepsOnlyTheNewest(t *testing.T) {
 
 func TestQueueSkipsWhatNeedsASpoiledPicture(t *testing.T) {
 	q := newQueue(video.H264)
-	q.push(compressed{data: []byte("A"), whole: true})
-	q.push(compressed{data: []byte("b")})
-	q.push(compressed{data: []byte("c")})
-	q.push(compressed{data: []byte("D"), whole: true})
-	q.push(compressed{data: []byte("e")})
+	q.push(compressed{arrived: arrived{data: []byte("A"), whole: true}})
+	q.push(compressed{arrived: arrived{data: []byte("b")}})
+	q.push(compressed{arrived: arrived{data: []byte("c")}})
+	q.push(compressed{arrived: arrived{data: []byte("D"), whole: true}})
+	q.push(compressed{arrived: arrived{data: []byte("e")}})
 	q.pop()
 	if skipped := q.spoiled(); skipped != 2 {
 		t.Errorf("skipped %d after A, want b and c", skipped)
@@ -91,8 +91,8 @@ func TestQueueSkipsWhatNeedsASpoiledPicture(t *testing.T) {
 	if skipped := q.spoiled(); skipped != 1 {
 		t.Errorf("skipped %d after D, want e", skipped)
 	}
-	q.push(compressed{data: []byte("f")})
-	q.push(compressed{data: []byte("G"), whole: true})
+	q.push(compressed{arrived: arrived{data: []byte("f")}})
+	q.push(compressed{arrived: arrived{data: []byte("G"), whole: true}})
 	if got := names(q); got != "G" {
 		t.Errorf("gave %q, want G", got)
 	}
