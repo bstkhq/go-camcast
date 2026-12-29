@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"image/jpeg"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -58,11 +59,42 @@ func TestARecordingThatIsCutSaysSo(t *testing.T) {
 	}
 }
 
-func TestAModeThatNoCameraHasIsRefused(t *testing.T) {
-	for _, s := range []Source{{"test:", 0, 48, 30}, {"test:", 64, -1, 30}, {"test:", 64, 48, 0}, {"file:/nowhere", 64, 48, -30}} {
-		if err := s.Run(t.Context(), func([]byte, time.Time) {}); err == nil || !strings.Contains(err.Error(), "no camera gives") {
-			t.Errorf("%v: error %v, want that no camera gives it", s, err)
+func TestASourceThatCannotWorkIsRefused(t *testing.T) {
+	for _, c := range []struct {
+		source Source
+		want   string
+	}{
+		{Source{"test:", 0, 48, 30}, "cannot give 0x48"},
+		{Source{"test:", 64, -1, 30}, "cannot give 64x-1"},
+		{Source{"test:", 64, 48, 0}, "at 0 fps"},
+		{Source{"file:/nowhere", 64, 48, -30}, "at -30 fps"},
+		{Source{"file:/nowhere", 64, 48, 1000000001}, "1000 fps"},
+		{Source{"/dev/nowhere", 65536, 48, 30}, "65535 pixels"},
+		{Source{"test:", math.MaxInt, 48, 30}, "3840 pixels"},
+		{Source{"test:", 64, 48, 121}, "120 fps"},
+		{Source{"file:", 64, 48, 30}, "without its path"},
+		{Source{"", 64, 48, 30}, "no device"},
+	} {
+		if err := c.source.Run(t.Context(), func([]byte, time.Time) {}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: error %v, want one about %q", c.source, err, c.want)
 		}
+	}
+}
+
+func TestARecordingThatIsNoFileIsRefusedAtOnce(t *testing.T) {
+	err := Source{Device: "file:" + t.TempDir(), Width: 64, Height: 48, FPS: 30}.Run(t.Context(), func([]byte, time.Time) {})
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("a directory: error %v, want that it is not a regular file", err)
+	}
+}
+
+func TestATestPictureThatNobodyWantsIsNotDrawn(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := time.Now()
+	err := Source{Device: "test:", Width: 3840, Height: 2160, FPS: 120}.Run(ctx, func([]byte, time.Time) {})
+	if err != context.Canceled || time.Since(start) > time.Second {
+		t.Errorf("%v after %v, want at once that it was cancelled", err, time.Since(start))
 	}
 }
 
@@ -98,7 +130,7 @@ func needFFmpeg(t *testing.T, load func() error) {
 // stream is a file of pictures of 64x48, which FFmpeg reads as it reads a webcam.
 func stream(t *testing.T, n int) (path string, pictures [][]byte) {
 	t.Helper()
-	pictures, err := pattern(64, 48, 30)
+	pictures, err := pattern(t.Context(), 64, 48, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +287,7 @@ func TestMomentTakesTheDriversTimeOnlyIfItIsTheWallClocks(t *testing.T) {
 
 func TestTheTestPictureMovesAndComesRound(t *testing.T) {
 	for _, c := range []struct{ fps, round int }{{20, 20}, {1, steps}} {
-		pictures, err := pattern(64, 48, c.fps)
+		pictures, err := pattern(t.Context(), 64, 48, c.fps)
 		if err != nil || len(pictures) != c.round {
 			t.Errorf("at %d fps a round has %d pictures and %v, want %d", c.fps, len(pictures), err, c.round)
 		}

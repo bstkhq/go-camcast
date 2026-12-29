@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -29,6 +31,16 @@ const (
 	moving = "test:"
 )
 
+const (
+	// longest is the most pixels a side of a JPEG has.
+	longest = 65535
+	// fastest is far over what cameras give.
+	fastest = 1000
+	// The test picture is drawn and compressed here, and a whole round of it is kept.
+	longestMoving = 3840
+	fastestMoving = 120
+)
+
 // silence is how long a camera may give nothing before it is opened again.
 const silence = 5 * time.Second
 
@@ -39,23 +51,41 @@ type Source struct {
 	FPS           int
 }
 
+// Check refuses a source that cannot work, whatever is connected to the computer.
+func (s Source) Check() error {
+	if s.Device == "" || s.Device == recording {
+		return errors.New("no device, or a recording without its path")
+	}
+	side, rate := longest, fastest
+	if s.Device == moving {
+		side, rate = longestMoving, fastestMoving
+	}
+	if min(s.Width, s.Height, s.FPS) <= 0 || max(s.Width, s.Height) > side || s.FPS > rate {
+		return fmt.Errorf("%q cannot give %v, want up to %d pixels a side and %d fps", s.Device, s, side, rate)
+	}
+	return nil
+}
+
 // Run opens the camera and gives send each JPEG with the time it was captured, until ctx
 // ends or the camera fails. The JPEG is send's to keep.
 func (s Source) Run(ctx context.Context, send func(jpeg []byte, captured time.Time)) error {
-	if s.Width <= 0 || s.Height <= 0 || s.FPS <= 0 {
-		return fmt.Errorf("no camera gives %v", s)
+	if err := s.Check(); err != nil {
+		return err
 	}
 	if path, ok := strings.CutPrefix(s.Device, recording); ok {
 		return s.playFile(ctx, path, send)
 	}
 	if s.Device == moving {
-		pictures, err := pattern(s.Width, s.Height, s.FPS)
+		pictures, err := pattern(ctx, s.Width, s.Height, s.FPS)
 		if err != nil {
 			return err
 		}
 		return s.play(ctx, pictures, send)
 	}
-	return s.webcam(ctx, send)
+	if err := s.webcam(ctx, send); err != nil {
+		return fmt.Errorf("camera %q: %w", s.Device, err)
+	}
+	return nil
 }
 
 // String is the mode, as 1920x1080 at 30 fps.
@@ -68,10 +98,7 @@ func (s Source) webcam(ctx context.Context, send func([]byte, time.Time)) error 
 		return err
 	}
 	format, device, options := s.input(runtime.GOOS)
-	if err := s.film(ctx, format, device, options, send); err != nil {
-		return fmt.Errorf("camera %q: %w", s.Device, err)
-	}
-	return nil
+	return s.film(ctx, format, device, options, send)
 }
 
 // film reads a device that FFmpeg opens in one of its input formats.
@@ -202,7 +229,7 @@ func moment(now time.Time, pts int64) time.Time {
 }
 
 func (s Source) playFile(ctx context.Context, path string, send func([]byte, time.Time)) error {
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return err
 	}
@@ -214,6 +241,20 @@ func (s Source) playFile(ctx context.Context, path string, send func([]byte, tim
 		return fmt.Errorf("no JPEG in %s", path)
 	}
 	return s.play(ctx, pictures, send)
+}
+
+// readFile reads a regular file. Another kind, as a pipe, may never end or never begin.
+func readFile(path string) ([]byte, error) {
+	// Without O_NONBLOCK, a pipe opens only when someone writes to it.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, errors.Join(err, fmt.Errorf("%s is not a regular file", path))
+	}
+	return io.ReadAll(f)
 }
 
 // play gives the pictures in a loop, as a camera would.

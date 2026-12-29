@@ -2,6 +2,7 @@ package capture
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/draw"
@@ -17,12 +18,19 @@ var bars = []color.RGBA{
 	{235, 16, 235, 255}, {235, 16, 16, 255}, {16, 16, 235, 255}, {16, 16, 16, 255},
 }
 
+// drawers is the most pictures drawn at once, each of up to 60 MB before it is compressed.
+const drawers = 8
+
 // steps is the fewest pictures in which the ball goes round.
 const steps = 8
 
 // pattern returns a test picture, for whoever has no camera at hand: a ball goes round once
 // over bars of colour, and ends where it began. It takes a second, or longer at a low rate.
-func pattern(width, height, fps int) ([][]byte, error) {
+// When ctx ends it draws no more.
+func pattern(ctx context.Context, width, height, fps int) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	still := image.NewRGBA(image.Rect(0, 0, width, height))
 	for i, c := range bars {
 		bar := image.Rect(i*width/len(bars), 0, (i+1)*width/len(bars), height)
@@ -30,12 +38,15 @@ func pattern(width, height, fps int) ([][]byte, error) {
 	}
 	pictures := make([][]byte, max(fps, steps))
 	failures := make([]error, len(pictures))
-	turn := make(chan struct{}, runtime.GOMAXPROCS(0))
+	turn := make(chan struct{}, min(runtime.GOMAXPROCS(0), drawers))
 	var workers sync.WaitGroup
 	for i := range pictures {
 		workers.Go(func() {
 			turn <- struct{}{}
 			defer func() { <-turn }()
+			if failures[i] = ctx.Err(); failures[i] != nil {
+				return
+			}
 			pictures[i], failures[i] = withBall(still, float64(i)/float64(len(pictures)))
 		})
 	}
