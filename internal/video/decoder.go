@@ -47,7 +47,11 @@ func (d *Decoder) open(codec Codec) error {
 	}
 	// By default FFmpeg gives a picture cut in its middle as good.
 	options := map[string]string{"err_detect": "explode"}
-	if codec != JPEG {
+	switch codec {
+	case H264:
+		// With more threads it says nothing of a slice that is cut.
+		options["threads"], options["flags"] = "1", "low_delay"
+	case H265:
 		// Slices keep no picture back, as threads by picture would.
 		options["threads"], options["thread_type"], options["flags"] = "4", "slice", "low_delay"
 	}

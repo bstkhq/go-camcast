@@ -7,6 +7,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +154,47 @@ func TestAPictureCutInItsMiddleIsNotGiven(t *testing.T) {
 //
 //	ffmpeg -f lavfi -i "color=black:s=320x180:r=30,geq=lum='40+40*mod(N,5)':cb=128:cr=128" -frames:v 7 \
 //	  -c:v libx264 -threads 1 -g 30 -bf 2 -x264-params b-adapt=0:b-pyramid=none:scenecut=0 reordered.h264
+func TestAPictureWithACutPartIsNotGiven(t *testing.T) {
+	// One picture in three slices, after its parameters and a comment.
+	//
+	//	ffmpeg -f lavfi -i color=white:s=320x180 -frames:v 1 -pix_fmt yuv420p -c:v libx264 \
+	//	  -threads 1 -x264-params slices=3 -bf 0 slices.h264
+	pictures(t, H264) // It skips the test if there is no FFmpeg.
+	data, err := os.ReadFile("testdata/slices.h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var units h264.AnnexB
+	if err := units.Unmarshal(data); err != nil {
+		t.Fatal(err)
+	}
+	decode := func(units [][]byte) (*image.RGBA, error) {
+		d, err := NewDecoder(H264)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		data, err := h264.AnnexB(units).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := d.Decode(data, time.Now())
+		return m, err
+	}
+	if m, err := decode(units); m == nil || err != nil {
+		t.Fatalf("the picture gives %v", err)
+	}
+	for cut := len(units) - 3; cut < len(units); cut++ {
+		for _, n := range []int{8, len(units[cut]) / 2, len(units[cut]) - 4} {
+			damaged := slices.Clone(units)
+			damaged[cut] = units[cut][:n]
+			if m, err := decode(damaged); m != nil || err == nil {
+				t.Errorf("a picture is given with %d bytes of %d in its part %d", n, len(units[cut]), cut)
+			}
+		}
+	}
+}
+
 func TestPicturesOutOfOrderKeepTheirTimes(t *testing.T) {
 	pictures(t, JPEG) // It skips the test without FFmpeg.
 	d, err := NewDecoder(H264)
