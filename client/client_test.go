@@ -166,7 +166,12 @@ func TestClientComesBackWhenTheServerDoes(t *testing.T) {
 }
 
 func TestOpenRefusesWhatIsNoChannel(t *testing.T) {
-	for address, options := range map[string]client.Options{"http://here/room/live": {}, "rtsp://here/room/live": {Transport: 7}} {
+	for address, options := range map[string]client.Options{
+		"http://here/room/live":       {},
+		"rtsp://here:65536/room/live": {},
+		"rtsp://here:0/room/live":     {},
+		"rtsp://here/room/live":       {Transport: 7},
+	} {
 		if c, err := client.Open(address, options); err == nil {
 			c.Close()
 			t.Errorf("%s with %+v was taken", address, options)
@@ -409,6 +414,24 @@ func TestAPictureHasItsOwnTimeWhenTheNextOneEndsIt(t *testing.T) {
 			t.Fatalf("picture %d by its time has colour %v, want %d", number, p.Image.RGBAAt(160, 90), grey)
 		}
 		time.Sleep(23 * time.Millisecond)
+	}
+}
+
+func TestClientWaitsForAWholePictureForAsLongAsOthersCome(t *testing.T) {
+	t.Parallel()
+	address, camera := serveOther(t, "h264")
+	watcher := watch(t, address, client.TCP)
+	// The whole ones, each fifth, are lost for longer than a channel may be silent.
+	const back = 200
+	camera.send(t, func(i int, packets []*rtp.Packet) []*rtp.Packet {
+		if i%5 == 0 && 0 < i && i < back {
+			return nil
+		}
+		return packets
+	})
+	wait(t, "pictures again", func() bool { return watcher.Stats().Pictures >= 20 })
+	if stats := watcher.Stats(); stats.Connections != 1 || stats.Skipped < back/2 {
+		t.Errorf("%+v, want more than %d skipped and the first connection still", stats, back/2)
 	}
 }
 

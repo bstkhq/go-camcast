@@ -73,7 +73,10 @@ if p, ok := camera.Latest(); ok && p.Number != last { // never waits
 
 It watches this library's server or any RTSP camera, in JPEG, H.264 or H.265, and connects
 again on its own. `Picture.Captured` is when the server's computer had the picture, by its
-clock. `Options.Transport` is TCP unless said. UDP drops a picture for each packet lost.
+clock. It is zero until the server says what time that clock has. This library's server says
+it as a connection begins; other cameras may take some seconds, or never do.
+
+`Options.Transport` is TCP unless said. UDP drops a picture for each packet lost.
 
 ## Configuration
 

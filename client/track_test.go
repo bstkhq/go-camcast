@@ -7,7 +7,10 @@ import (
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"runtime"
 	"testing"
+	"time"
+	"weak"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/pion/rtp"
@@ -63,14 +66,10 @@ func packet(picture int, last bool, payload []byte) *rtp.Packet {
 func see(pictures []arrived, q *queue) []uint32 {
 	var out []uint32
 	for _, p := range pictures {
-		if p.missing || p.data == nil {
-			q.broken()
+		q.add(p, time.Time{})
+		if _, ok := q.pop(); ok {
+			out = append(out, p.at/3000)
 		}
-		if p.data == nil || q.push(compressed{data: p.data, whole: p.whole}) > 0 {
-			continue
-		}
-		q.pop()
-		out = append(out, p.at/3000)
 	}
 	return out
 }
@@ -175,15 +174,25 @@ func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
 }
 
 func TestAnEndlessPictureIsBroken(t *testing.T) {
-	track, piece := track264(t), make([]byte, 1<<20)
-	piece[0] = 0x41
+	track := track264(t)
+	var pieces []weak.Pointer[byte]
 	for range 40 {
+		piece := make([]byte, 1<<20)
+		piece[0] = 0x41
+		pieces = append(pieces, weak.Make(&piece[0]))
 		if got := track.add(packet(0, false, piece)); len(got) > 0 {
 			t.Fatalf("%d pictures of one without end", len(got))
 		}
-		if n := len(track.open.packets); n > 17 {
-			t.Fatalf("%d packets of 1 MB are kept", n)
+	}
+	runtime.GC()
+	kept := 0
+	for _, piece := range pieces {
+		if piece.Value() != nil {
+			kept++
 		}
+	}
+	if kept > 17 {
+		t.Errorf("%d MB of it are kept, want 17 at most", kept)
 	}
 	if got := track.add(packet(1, true, slices264[0][0])); len(got) != 2 || got[0].data != nil || got[1].data == nil {
 		t.Errorf("%d pictures, want a broken one and a good one", len(got))

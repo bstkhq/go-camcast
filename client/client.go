@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	neturl "net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -20,7 +22,8 @@ import (
 )
 
 const (
-	// silence is how long a channel may give nothing before the client connects again.
+	// silence is how long a channel may give nothing before the client connects again. One
+	// that gives pictures that need a lost one is not silent: a whole one is on its way.
 	silence = 3 * time.Second
 	retry   = 500 * time.Millisecond
 	// fresh is how long a picture counts as what the camera sees now.
@@ -56,7 +59,8 @@ type Picture struct {
 	// Number counts the pictures of this client from 1, so a new one is told from the last.
 	Number uint64
 	// Captured is when the server's computer had it from the camera, by that computer's
-	// clock. It is zero for the first moments of a connection, until the server says it.
+	// clock. It is zero until the server says what time that clock has. This library's
+	// server says it as a connection begins; others may take some seconds, or never do.
 	Captured time.Time
 	// Ready is when it was ready to paint, by this computer's clock.
 	Ready time.Time
@@ -85,7 +89,7 @@ type Client struct {
 // Open starts to watch an address as rtsp://host:8554/room/live and returns at once. It
 // fails only for an address that is not one, or where FFmpeg's libraries are missing.
 func Open(address string, options Options) (*Client, error) {
-	url, err := base.ParseURL(address)
+	url, err := parse(address)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +106,18 @@ func Open(address string, options Options) (*Client, error) {
 	c := &Client{url: url, options: options, cancel: cancel, done: make(chan struct{})}
 	go c.run(ctx)
 	return c, nil
+}
+
+func parse(address string) (*base.URL, error) {
+	url, err := base.ParseURL(address)
+	if err != nil {
+		return nil, err
+	}
+	port := (*neturl.URL)(url).Port()
+	if n, err := strconv.ParseUint(port, 10, 16); port != "" && (err != nil || n == 0) {
+		return nil, fmt.Errorf("port %q, want one from 1 to 65535", port)
+	}
+	return url, nil
 }
 
 // Close stops watching and waits until it has.
@@ -197,16 +213,9 @@ func (c *Client) play(ctx context.Context, log *slog.Logger, conn *gortsplib.Cli
 	}
 	conn.OnPacketRTP(media, t.format, func(packet *rtp.Packet) {
 		for _, picture := range t.add(packet) {
-			if picture.missing || picture.data == nil {
-				pictures.broken()
-			}
-			if picture.data == nil {
-				c.skip(1)
-				continue
-			}
 			// It may be the picture before this packet's.
 			captured, _ := conn.PacketNTP(media, &rtp.Packet{Header: rtp.Header{PayloadType: packet.PayloadType, Timestamp: picture.at}})
-			c.skip(pictures.push(compressed{picture.data, picture.whole, captured}))
+			c.skip(pictures.add(picture, captured))
 		}
 	})
 	if _, err := conn.Play(nil); err != nil {
@@ -231,16 +240,16 @@ func (c *Client) decode(ctx context.Context, decoder *video.Decoder, pictures *q
 			return err
 		case <-quiet.C:
 			return errors.New("the channel gives no pictures")
-		case <-pictures.ready:
-		}
-		if c.paint(decoder, pictures) {
+		case <-pictures.came:
 			quiet.Reset(silence)
+		case <-pictures.ready:
+			c.paint(decoder, pictures)
 		}
 	}
 }
 
-// paint makes ready what waits, and reports whether there was a picture in it.
-func (c *Client) paint(decoder *video.Decoder, pictures *queue) (painted bool) {
+// paint makes ready what waits.
+func (c *Client) paint(decoder *video.Decoder, pictures *queue) {
 	for next, ok := pictures.pop(); ok; next, ok = pictures.pop() {
 		picture, captured, err := decoder.Decode(next.data, next.captured)
 		if err != nil {
@@ -248,10 +257,8 @@ func (c *Client) paint(decoder *video.Decoder, pictures *queue) (painted bool) {
 		}
 		if picture != nil {
 			c.show(picture, captured)
-			painted = true
 		}
 	}
-	return painted
 }
 
 func (c *Client) show(painted *image.RGBA, captured time.Time) {

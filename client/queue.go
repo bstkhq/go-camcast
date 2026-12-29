@@ -20,6 +20,7 @@ type compressed struct {
 // the rest wait for the next whole one instead of painting rubbish.
 type queue struct {
 	room  int
+	came  chan struct{} // Holds one when a picture came, good or not.
 	ready chan struct{} // Holds one when there is something to take.
 
 	mu      sync.Mutex
@@ -28,11 +29,30 @@ type queue struct {
 }
 
 func newQueue(codec video.Codec) *queue {
-	q := &queue{room: 30, lost: true, ready: make(chan struct{}, 1)}
+	q := &queue{room: 30, lost: true, came: make(chan struct{}, 1), ready: make(chan struct{}, 1)}
 	if codec == video.JPEG {
 		q.room = 1
 	}
 	return q
+}
+
+func signal(to chan struct{}) {
+	select {
+	case to <- struct{}{}:
+	default:
+	}
+}
+
+// add takes a picture as it came and returns how many are skipped, that one or others.
+func (q *queue) add(p arrived, captured time.Time) (skipped int) {
+	signal(q.came)
+	if p.missing || p.data == nil {
+		q.broken()
+	}
+	if p.data == nil {
+		return 1
+	}
+	return q.push(compressed{p.data, p.whole, captured})
 }
 
 // push adds a picture and returns how many are skipped for it.
@@ -52,10 +72,7 @@ func (q *queue) push(p compressed) (skipped int) {
 	}
 	q.lost = false
 	q.waiting = append(q.waiting, p)
-	select {
-	case q.ready <- struct{}{}:
-	default:
-	}
+	signal(q.ready)
 	return skipped
 }
 
