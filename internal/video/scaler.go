@@ -29,7 +29,11 @@ func (s *scaler) prepare(from, to shape) error {
 	}
 	s.close()
 	s.from, s.to = from, to
-	s.ctx = swscale.GetContext(from.width, from.height, from.format, to.width, to.height, to.format, swscale.FlagPoint, nil, nil, nil)
+	flags := int32(swscale.FlagPoint)
+	if from.width != to.width || from.height != to.height {
+		flags = swscale.FlagBilinear
+	}
+	s.ctx = swscale.GetContext(from.width, from.height, from.format, to.width, to.height, to.format, flags, nil, nil, nil)
 	if s.ctx == nil {
 		return fmt.Errorf("FFmpeg cannot convert %+v into %+v", from, to)
 	}

@@ -1,4 +1,4 @@
-// Package video decompresses pictures in memory with FFmpeg.
+// Package video compresses and decompresses pictures in memory with FFmpeg.
 package video
 
 import (
@@ -27,12 +27,13 @@ var errMemory = errors.New("FFmpeg has no memory")
 // Load loads FFmpeg's libraries once.
 var Load = sync.OnceValue(ffmpeg.Init)
 
-// open opens a codec with its options.
-func open(codec avcodec.Codec, options map[string]string) (avcodec.Context, error) {
+// open opens a codec with its options, after prepare sets what is not one.
+func open(codec avcodec.Codec, prepare func(avcodec.Context), options map[string]string) (avcodec.Context, error) {
 	ctx := avcodec.AllocContext3(codec)
 	if ctx == nil {
 		return nil, errMemory
 	}
+	prepare(ctx)
 	var opts avutil.Dictionary
 	defer avutil.DictFree(&opts)
 	for key, value := range options {
