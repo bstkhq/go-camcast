@@ -10,7 +10,7 @@ It does not record, and has no sound, motion detection or web player. It is no g
 server either: to take in streams, turn them into other protocols or record them, use
 [MediaMTX](https://github.com/bluenviron/mediamtx).
 
-**It is being built.** What is here shares a camera's own JPEGs. The
+**It is being built.** What is here shares a camera's own JPEGs and watches them. The
 [issues](https://github.com/bstkhq/go-camcast/issues) say what comes next.
 
 ## Install
@@ -56,6 +56,28 @@ It is watched at `rtsp://192.168.1.20:8554/room/original`. With no camera at han
 The cameras do not depend on RTSP. With its port busy, a viewer stuck or nobody watching,
 your program gets its pictures all the same, and what fails is tried again each second.
 
+## Client
+
+```go
+camera, err := client.Open("rtsp://192.168.1.20:8554/room/original", client.Options{})
+if err != nil {
+	// ...
+}
+defer camera.Close()
+
+if p, ok := camera.Latest(); ok && p.Number != last { // never waits
+	last = p.Number
+	paint(p.Image) // *image.RGBA
+}
+```
+
+It watches this library's server or any RTSP camera, in JPEG, H.264 or H.265, and connects
+again on its own. `Picture.Captured` is when the server's computer had the picture, by its
+clock. It is zero until the server says what time that clock has. This library's server says
+it as a connection begins; other cameras may take some seconds, or never do.
+
+`Options.Transport` is TCP unless said. UDP drops a picture for each packet lost.
+
 ## Configuration
 
 `server.ReadConfig` reads the same from a YAML file:
@@ -93,6 +115,14 @@ each viewer at 1080p30.
   JPEG, may open as raw video. It is refused then, and the error says so. DirectShow picks the
   first mode that fits, and [go-ffmpeg-ffi](https://github.com/bstkhq/go-ffmpeg-ffi) cannot ask
   it for JPEG yet.
+- A camera that leaves the last part of a picture unsent or cuts it, and says that nothing is
+  missing, may make the client show it as FFmpeg mends it, as FFmpeg does not always tell: in
+  H.264 it misses some cuts of a few bytes, and in H.265 one part cut of several. What the
+  network loses is noticed.
+- A camera that sends its pictures out of order (B-frames, as some IP cameras do) makes the
+  client wait for one or two more before it has each. This library's server never does.
+- In H.264 only an IDR picture is taken for a whole one. With a camera that seldom sends one, the
+  client shows nothing until it comes, as a connection begins or after a loss.
 - The video is not encrypted. Use a private network.
 - A viewer over UDP that vanishes without a goodbye gets pictures for 20 s more. Over TCP it
   is noticed at once, or after 10 s if it hangs.
