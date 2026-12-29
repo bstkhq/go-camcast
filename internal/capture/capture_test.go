@@ -179,21 +179,28 @@ func TestACameraThatCannotBeUsedSaysWhy(t *testing.T) {
 }
 
 func TestOnlyTheModeThatWasAskedForIsAccepted(t *testing.T) {
-	s := Source{Width: 1280, Height: 720, FPS: 30}
 	for _, c := range []struct {
-		width, height, frames, seconds int
-		ok                             bool
+		fps, width, height, frames, seconds int
+		ok                                  bool
 	}{
-		{1280, 720, 30, 1, true},
-		{1280, 720, 30000, 1001, true}, // Many cameras say 30 and give 29.97.
-		{1280, 720, 0, 0, true},        // Not known.
-		{640, 480, 30, 1, false},
-		{1280, 960, 30, 1, false},
-		{1280, 720, 15, 1, false},
-		{1280, 720, 60, 1, false},
+		{30, 1280, 720, 30, 1, true},
+		{30, 1280, 720, 30000, 1001, true}, // Many cameras say 30 and give 29.97.
+		{60, 1280, 720, 60000, 1001, true},
+		{30, 1280, 720, 10000000, 333333, true}, // DirectShow counts in units of 100 ns.
+		{30, 1280, 720, 0, 0, true},             // Not known.
+		{1, 1280, 720, 1, 1, true},
+		{30, 640, 480, 30, 1, false},
+		{30, 1280, 960, 30, 1, false},
+		{30, 1280, 720, 15, 1, false},
+		{30, 1280, 720, 60, 1, false},
+		{29, 1280, 720, 30000, 1001, false},
+		{1, 1280, 720, 1, 2, false},
+		{1, 1280, 720, 1, 5, false},
+		{1, 1280, 720, 3, 2, false},
 	} {
+		s := Source{Width: 1280, Height: 720, FPS: c.fps}
 		if err := s.accept(c.width, c.height, c.frames, c.seconds); (err == nil) != c.ok {
-			t.Errorf("%dx%d at %d/%d: %v", c.width, c.height, c.frames, c.seconds, err)
+			t.Errorf("%dx%d at %d/%d for %d fps: %v", c.width, c.height, c.frames, c.seconds, c.fps, err)
 		}
 	}
 }

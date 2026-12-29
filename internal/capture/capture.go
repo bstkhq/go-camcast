@@ -112,8 +112,8 @@ func (s Source) accept(width, height, frames, seconds int) error {
 	if frames == 0 || seconds == 0 {
 		return nil
 	}
-	// Many cameras give 29.97 for 30.
-	if fps := float64(frames) / float64(seconds); math.Abs(fps-float64(s.FPS)) >= 1 {
+	// Many cameras give 29.97 for 30. One that gives 29 is in another mode.
+	if fps, want := float64(frames)/float64(seconds), float64(s.FPS); math.Abs(fps-want) > want/100 {
 		return fmt.Errorf("it gives %.4g fps, and not %v", fps, s)
 	}
 	return nil
