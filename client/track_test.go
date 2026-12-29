@@ -2,12 +2,14 @@ package client
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 	"weak"
@@ -161,81 +163,107 @@ func TestATimestampThatComesBackIsAnotherPicture(t *testing.T) {
 	}
 }
 
+// Parameters of two sizes of picture, as x264 and x265 write them.
+var (
+	sequence1, picture1 = unit("6764000dacb40a0cfcf80880000003008000001e478a1550"), unit("68ef0fcb")
+	sequence2, picture2 = unit("6764000bacb2051b6022000003000200000300781e285490"), unit("68ebc3cb22c0")
+	video5, sequence5   = unit("40010c01ffff01600000030090000003000003003cba0240"), unit("42010101600000030090000003000003003ca00a080c1f3e5ba4a4c2f0168080000003008000000f04")
+	picture5            = unit("4401c0718312")
+)
+
+func unit(text string) []byte {
+	out, err := hex.DecodeString(text)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
 func TestWhatHasNoPictureGoesWithTheNextOne(t *testing.T) {
 	track := track264(t)
-	parameters, comment := []byte{0x67, 1}, []byte{0x06, 5}
-	if got := append(track.add(packet(0, true, parameters)), track.add(packet(0, true, comment))...); len(got) > 0 {
-		t.Fatalf("%+v of no picture", got)
+	comment := []byte{6, 5, 2, 7, 7, 0x80}
+	for i, unit := range [][]byte{sequence1, picture1, comment} {
+		if got := track.add(packet(i, true, unit)); len(got) > 0 {
+			t.Fatalf("%+v of no picture", got)
+		}
 	}
-	got := track.add(packet(1, true, slices264[0][0]))
-	if len(got) != 1 || !got[0].whole || !bytes.Contains(got[0].data, parameters) || !bytes.Contains(got[0].data, comment) {
+	got := track.add(packet(3, true, slices264[0][0]))
+	if len(got) != 1 || !got[0].whole || !bytes.Contains(got[0].data, sequence1) || !bytes.Contains(got[0].data, comment) {
 		t.Errorf("%+v, want a whole picture with what came before it", got)
 	}
 }
 
-func TestAPartOfAPictureThatLooksLikeNoneIsBroken(t *testing.T) {
-	for name, c := range map[string]struct {
-		track         *track
-		good, damaged []byte
-	}{
-		"h264 delimiter": {track264(t), slices264[0][0], []byte{0x49, 0x88, 1}},
-		"h264 comment":   {track264(t), slices264[0][0], []byte{0x46, 0x88, 1}},
-		"h265 delimiter": {track265(t), slices265[0][0], []byte{0x46, 1, 0x88, 1}},
-	} {
-		c.track.add(packet(0, true, c.good))
-		if got := c.track.add(packet(1, true, c.damaged)); len(got) != 1 || got[0].data != nil {
-			t.Errorf("%s: %+v, want a broken picture", name, got)
-		}
-	}
-	// What may come between two pictures is no harm.
+func TestADamagedPartOfAPictureIsNotTakenForAnother(t *testing.T) {
+	part4, part5 := unit("419a2740502097fffeb52a800042c0"), slices265[1][0]
 	for name, c := range map[string]struct {
 		track *track
-		units [][]byte
+		good  [][]byte // What may come between two pictures, and be no harm.
+		part  []byte
+		heads []byte // What the first byte of the part may turn into.
 	}{
-		"h264": {track264(t), [][]byte{{9, 0x10}, {6, 1}, {0x67, 1}, {0x68, 1}, {12, 0xff}, {10}, {11}}},
-		"h265": {track265(t), [][]byte{{70, 1, 0x10}, {78, 1, 1}, {64, 1, 1}, {66, 1, 1}, {68, 1, 1}, {76, 1, 0xff}, {72, 1}, {74, 1}}},
+		"h264": {
+			track264(t),
+			[][]byte{{9, 0x10}, {6, 5, 1, 7, 0x80}, sequence1, picture1, {12, 0xff, 0xff, 0x80}, {10}, {11}},
+			part4,
+			[]byte{0x46, 0x06, 0x47, 0x48, 0x49, 0x4a, 0x0b, 0x0c, 0x4d, 0x58},
+		},
+		"h265": {
+			track265(t),
+			[][]byte{{70, 1, 0x50}, {78, 1, 5, 1, 7, 0x80}, video5, sequence5, picture5, {76, 1, 0xff, 0x80}, {72, 1}, {74, 1}},
+			part5,
+			[]byte{64, 66, 68, 70, 72, 74, 76, 78, 80, 96},
+		},
 	} {
-		for _, unit := range c.units {
-			if got := c.track.add(packet(0, true, unit)); len(got) > 0 {
-				t.Errorf("%s: %v is taken for a picture", name, unit)
+		for i, unit := range c.good {
+			if got := c.track.add(packet(i, true, unit)); len(got) > 0 {
+				t.Errorf("%s: %x is taken for a damaged picture", name, unit)
+			}
+		}
+		for i, head := range c.heads {
+			damaged := append([]byte{head}, c.part[1:]...)
+			if got := c.track.add(packet(100+i, true, damaged)); len(got) != 1 || got[0].data != nil {
+				t.Errorf("%s: %x is not taken for a damaged picture", name, damaged)
 			}
 		}
 	}
 }
 
 func TestTheNewestParametersGoWithEachWholePicture(t *testing.T) {
-	track, err := h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1, SPS: []byte{0x67, 1}, PPS: []byte{0x68, 1}})
+	track, err := h264Track(&format.H264{PayloadTyp: 96, PacketizationMode: 1, SPS: sequence1, PPS: picture1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, c := range []struct {
-		came []byte
-		want [][]byte // Before the picture, but for what came with it.
+		came [][]byte
+		want [][]byte
 	}{
-		{nil, [][]byte{{0x67, 1}, {0x68, 1}}},
-		{[]byte{0x67, 2}, [][]byte{{0x67, 2}, {0x68, 1}}},
-		{[]byte{0x68, 2}, [][]byte{{0x67, 2}, {0x68, 2}}},
-		{nil, [][]byte{{0x67, 2}, {0x68, 2}}},
+		{nil, [][]byte{sequence1, picture1}},
+		{[][]byte{sequence2, picture2}, [][]byte{sequence2, picture2}},
+		{nil, [][]byte{sequence2, picture2}},
+		{[][]byte{{0x68, 1}}, [][]byte{sequence2, picture2}},       // One that nobody can read.
+		{[][]byte{{0x68, 0x88}}, [][]byte{sequence2, picture2}},    // One of a sequence that never came.
+		{[][]byte{{0x67, 0x88, 1}}, [][]byte{sequence2, picture2}}, // A sequence that ends too soon.
+		{[][]byte{picture1}, [][]byte{sequence2, picture1}},
 	} {
-		if c.came != nil {
-			c.want = append(c.want, c.came)
-			if got := track.add(packet(2*i, true, c.came)); len(got) > 0 {
-				t.Fatalf("%+v of no picture", got)
-			}
+		units := append(slices.Clone(c.came), slices264[0][0])
+		var got []arrived
+		for j, unit := range units {
+			got = append(got, track.add(packet(i, j == len(units)-1, unit))...)
 		}
-		got := track.add(packet(2*i+1, true, slices264[0][0]))
-		if want := join(append(c.want, slices264[0][0])); len(got) != 1 || !bytes.Equal(got[0].data, want) {
-			t.Errorf("picture %d: %v, want %v", i, got, want)
+		if want := join(append(c.want, units...)); len(got) != 1 || !bytes.Equal(got[0].data, want) {
+			t.Errorf("picture %d: %+v, want %x", i, got, want)
 		}
 	}
 }
 
 func TestWhatComesBetweenPicturesHasAnEndToo(t *testing.T) {
-	track, comment := track264(t), make([]byte, 1<<20)
-	comment[0] = 6
+	// One of kind 5, whose size takes a byte for each 255.
+	track, comment := track264(t), []byte{6, 5}
+	comment = append(append(append(comment, bytes.Repeat([]byte{0xff}, 4112)...), 0), bytes.Repeat([]byte{7}, 4112*255)...)
+	comment = append(comment, 0x80)
 	broken := 0
 	for i := range 40 {
-		for _, p := range append(track.add(packet(2*i, true, comment)), track.add(packet(2*i+1, true, []byte{6, 1}))...) {
+		for _, p := range append(track.add(packet(2*i, true, comment)), track.add(packet(2*i+1, true, []byte{6, 1, 0, 0x80}))...) {
 			if p.data == nil {
 				broken++
 			}

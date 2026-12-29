@@ -190,12 +190,26 @@ func TestADecoderForgetsWhatNeverComesOut(t *testing.T) {
 	defer d.Close()
 	sent := split(t, "reordered.h264", H264)
 	for range 100 {
-		for _, data := range [][]byte{sent[0], sent[1][:len(sent[1])/2]} {
-			_, _, _ = d.Decode(data, time.Now())
+		if m, _, err := d.Decode(sent[0], time.Now()); m != nil || err != nil {
+			t.Fatalf("a picture out of order gave %v and %v, want that it waits", m, err)
+		}
+		if m, _, err := d.Decode(sent[1][:len(sent[1])/2], time.Now()); m != nil || err == nil {
+			t.Fatalf("half a picture gave %v and no error", m)
 		}
 	}
 	if n := len(d.held); n > reordered {
 		t.Errorf("it remembers %d pictures, want %d at most", n, reordered)
+	}
+	given := 0
+	for _, data := range sent {
+		if m, _, err := d.Decode(data, time.Now()); err != nil {
+			t.Fatal(err)
+		} else if m != nil {
+			given++
+		}
+	}
+	if given < 4 {
+		t.Errorf("%d pictures of 7 after that", given)
 	}
 }
 

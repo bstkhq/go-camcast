@@ -170,6 +170,8 @@ func TestOpenRefusesWhatIsNoChannel(t *testing.T) {
 		"http://here/room/live":       {},
 		"rtsp://here:65536/room/live": {},
 		"rtsp://here:0/room/live":     {},
+		"rtsp://127.0.0.1:8554:8555/": {},
+		"rtsp://127.0.0.1:abc:8555/":  {},
 		"rtsp://here/room/live":       {Transport: 7},
 	} {
 		if c, err := client.Open(address, options); err == nil {

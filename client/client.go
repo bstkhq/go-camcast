@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"net/netip"
 	neturl "net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -113,7 +115,10 @@ func parse(address string) (*base.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	port := (*neturl.URL)(url).Port()
+	host, port := (*neturl.URL)(url).Hostname(), (*neturl.URL)(url).Port()
+	if _, err := netip.ParseAddr(host); err != nil && strings.Contains(host, ":") {
+		return nil, fmt.Errorf("host %q, want a name or an IP address", host)
+	}
 	if n, err := strconv.ParseUint(port, 10, 16); port != "" && (err != nil || n == 0) {
 		return nil, fmt.Errorf("port %q, want one from 1 to 65535", port)
 	}

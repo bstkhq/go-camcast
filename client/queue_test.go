@@ -45,10 +45,14 @@ func TestQueueOfASlowDecoderStartsAgainAtAWholePicture(t *testing.T) {
 func TestQueueForgetsWhatItSkips(t *testing.T) {
 	q := newQueue(video.H264)
 	var pictures []weak.Pointer[byte]
+	skipped := 0
 	for i := range 31 {
 		data := make([]byte, 32<<10)
 		pictures = append(pictures, weak.Make(&data[0]))
-		q.push(compressed{data: data, whole: i == 0})
+		skipped += q.push(compressed{data: data, whole: i == 0})
+	}
+	if skipped != 31 {
+		t.Fatalf("%d pictures skipped, want the 30 that waited and the one that had no room", skipped)
 	}
 	runtime.GC()
 	for i, p := range pictures {
@@ -56,7 +60,10 @@ func TestQueueForgetsWhatItSkips(t *testing.T) {
 			t.Errorf("picture %d is kept", i)
 		}
 	}
-	runtime.KeepAlive(q)
+	q.push(compressed{data: []byte("B"), whole: true})
+	if got := names(q); got != "B" {
+		t.Errorf("gave %q after that, want B", got)
+	}
 }
 
 func TestQueueOfJPEGKeepsOnlyTheNewest(t *testing.T) {

@@ -1,7 +1,6 @@
 package client
 
 import (
-	"cmp"
 	"errors"
 	"slices"
 
@@ -26,42 +25,12 @@ type track struct {
 	// unpacker returns what gives the units of one picture. It is new for each.
 	unpacker func() (unpack, error)
 	syntax   syntax
-	// parameters are what the decoder needs before a picture, for the servers that do not
-	// send them with each whole one. They are the newest ones that came.
-	parameters [][]byte
+	// parameters go before each whole picture, for the servers that do not send them with it.
+	parameters known
 
 	open    gathered
 	missing bool     // Packets were lost since the last picture ended.
 	loose   [][]byte // Units that came without a picture and go with the next one.
-}
-
-// syntax is how a codec tells its units apart. That of JPEG is empty.
-type syntax struct {
-	kind func(unit []byte) byte
-	head int // The bytes before the unit's own.
-	// The first and the last kind of each: a part of a picture, a part of one that needs no
-	// other, and parameters.
-	slice, whole, parameters [2]byte
-	// others are the first bytes of the units that may come between two pictures, with the
-	// size of the unit, or 0 for any.
-	others map[byte]int
-}
-
-func (s syntax) is(unit []byte, kinds [2]byte) bool {
-	return kinds[0] <= s.kind(unit) && s.kind(unit) <= kinds[1]
-}
-
-// begins reports whether a unit begins a picture that needs no other. Both codecs say in the
-// same bit, after the head, whether a slice is the first one of its picture.
-func (s syntax) begins(unit []byte) bool {
-	return s.is(unit, s.whole) && len(unit) > s.head && unit[s.head]&0x80 != 0
-}
-
-// between reports whether a unit may come without a picture. One that may not is a damaged
-// part of a picture.
-func (s syntax) between(unit []byte) bool {
-	size, ok := s.others[unit[0]]
-	return s.is(unit, s.parameters) || ok && (size == 0 || size == len(unit))
 }
 
 // unpack takes a packet, and gives the units of a picture with its last one.
@@ -121,40 +90,34 @@ func (t *track) end(out []arrived) []arrived {
 		picture.whole, picture.data = true, units[0]
 		return append(out, picture)
 	}
-	t.learn(units)
+	sliced, sound := t.sort(units)
 	units = append(loose, units...)
-	if !slices.ContainsFunc(units, func(unit []byte) bool { return t.syntax.is(unit, t.syntax.slice) }) {
-		if slices.ContainsFunc(units, func(unit []byte) bool { return !t.syntax.between(unit) }) {
-			return append(out, picture)
+	if !sliced {
+		if !sound {
+			return append(out, picture) // A damaged part of one.
 		}
 		t.loose, t.missing = units, missing
 		return out
 	}
 	if picture.whole = slices.ContainsFunc(units, t.syntax.begins); picture.whole {
-		units = append(slices.Clone(t.parameters), units...)
+		units = append(t.parameters.units(), units...)
 	}
 	picture.data = join(units)
 	return append(out, picture)
 }
 
-// learn keeps the parameters that came, instead of those before of the same kinds.
-func (t *track) learn(units [][]byte) {
-	came := map[byte]bool{}
-	var fresh [][]byte
+// sort learns the parameters among the units, and reports whether there is a part of a picture
+// and whether all the rest is what it says.
+func (t *track) sort(units [][]byte) (sliced, sound bool) {
+	sound = true
 	for _, unit := range units {
-		if t.syntax.is(unit, t.syntax.parameters) {
-			came[t.syntax.kind(unit)] = true
-			fresh = append(fresh, unit)
+		if t.syntax.is(unit, t.syntax.slice) {
+			sliced = true
+		} else if !t.parameters.learn(t.syntax, unit) && !t.syntax.other(unit) {
+			sound = false
 		}
 	}
-	for _, unit := range t.parameters {
-		if !came[t.syntax.kind(unit)] {
-			fresh = append(fresh, unit)
-		}
-	}
-	// Each kind needs the one before it.
-	slices.SortStableFunc(fresh, func(a, b []byte) int { return cmp.Compare(t.syntax.kind(a), t.syntax.kind(b)) })
-	t.parameters = fresh
+	return sliced, sound
 }
 
 var errDamaged = errors.New("packets were lost")
@@ -219,49 +182,36 @@ func jpegTrack(f *format.MJPEG) (*track, error) {
 	}}, nil
 }
 
-var syntax264 = syntax{
-	kind: func(unit []byte) byte { return unit[0] & 31 }, head: 1,
-	slice: [2]byte{1, 5}, whole: [2]byte{5, 5}, parameters: [2]byte{7, 8},
-	// A comment, a delimiter, the end of a sequence and of a stream, and filling.
-	others: map[byte]int{6: 0, 9: 2, 10: 1, 11: 1, 12: 0},
-}
-
-var syntax265 = syntax{
-	kind: func(unit []byte) byte { return unit[0] >> 1 & 63 }, head: 2,
-	slice: [2]byte{0, 31}, whole: [2]byte{16, 21}, parameters: [2]byte{32, 34},
-	// A delimiter, the end of a sequence and of a stream, filling and comments.
-	others: map[byte]int{35 << 1: 3, 36 << 1: 2, 37 << 1: 2, 38 << 1: 0, 39 << 1: 0, 40 << 1: 0},
-}
-
 func h264Track(f *format.H264) (*track, error) {
-	t := &track{codec: video.H264, format: f, syntax: syntax264, parameters: present(f.SPS, f.PPS), unpacker: func() (unpack, error) {
-		decoder, err := f.CreateDecoder()
-		if err != nil {
-			return nil, err
-		}
-		return units(decoder.Decode2), nil
-	}}
-	_, err := t.unpacker()
-	return t, err
+	return unitsTrack(video.H264, f, syntax264, units(f.CreateDecoder), f.SPS, f.PPS)
 }
 
 func h265Track(f *format.H265) (*track, error) {
-	t := &track{codec: video.H265, format: f, syntax: syntax265, parameters: present(f.VPS, f.SPS, f.PPS), unpacker: func() (unpack, error) {
-		decoder, err := f.CreateDecoder()
-		if err != nil {
-			return nil, err
-		}
-		return units(decoder.Decode2), nil
-	}}
-	_, err := t.unpacker()
+	return unitsTrack(video.H265, f, syntax265, units(f.CreateDecoder), f.VPS, f.SPS, f.PPS)
+}
+
+// unitsTrack is a track of pictures in units, with the parameters of the description.
+func unitsTrack(codec video.Codec, f format.Format, s syntax, unpacker func() (unpack, error), parameters ...[]byte) (*track, error) {
+	t := &track{codec: codec, format: f, syntax: s, unpacker: unpacker}
+	t.sort(present(parameters...))
+	_, err := unpacker()
 	return t, err
 }
 
-// units leaves out the timestamp, which is that of all the packets.
-func units(decode func(*rtp.Packet) ([][]byte, uint32, error)) unpack {
-	return func(p *rtp.Packet) ([][]byte, error) {
-		units, _, err := decode(p)
-		return units, err
+// units makes an unpacker of gortsplib's. It leaves out the timestamp, which is that of all
+// the packets.
+func units[D interface {
+	Decode2(*rtp.Packet) ([][]byte, uint32, error)
+}](create func() (D, error)) func() (unpack, error) {
+	return func() (unpack, error) {
+		decoder, err := create()
+		if err != nil {
+			return nil, err
+		}
+		return func(p *rtp.Packet) ([][]byte, error) {
+			units, _, err := decoder.Decode2(p)
+			return units, err
+		}, nil
 	}
 }
 
